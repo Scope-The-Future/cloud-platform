@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+import aio_pika
+from aio_pika import DeliveryMode, ExchangeType, Message
+from google.protobuf.message import DecodeError
+
+from app.core.errors import BrokerUnavailable, InvalidMasterdata
+from app.core.settings import Settings
+from app import gateway_mq_pb2
+
+log = logging.getLogger("fleet-sync.rabbitmq")
+
+MasterdataHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
+GatewayEventHandler = Callable[[gateway_mq_pb2.GatewayEvent], Awaitable[None]]
+
+
+class RabbitMQ:
+    def __init__(
+        self,
+        settings: Settings,
+    ) -> None:
+        self._settings = settings
+        self._on_masterdata_handler: MasterdataHandler | None = None
+        self._on_gateway_event_handler: GatewayEventHandler | None = None
+        self._connection: aio_pika.RobustConnection | None = None
+        self._events_exchange: aio_pika.abc.AbstractExchange | None = None
+
+    def set_handlers(
+        self,
+        on_masterdata: MasterdataHandler,
+        on_gateway_event: GatewayEventHandler,
+    ) -> None:
+        self._on_masterdata_handler = on_masterdata
+        self._on_gateway_event_handler = on_gateway_event
+
+    @property
+    def status(self) -> str:
+        if self._connection is None or self._connection.is_closed:
+            return "connecting"
+        return "connected"
+
+    async def run(self) -> None:
+        delay = 1.0
+        while True:
+            try:
+                self._connection = await aio_pika.connect_robust(
+                    host=self._settings.rabbitmq_host,
+                    port=self._settings.rabbitmq_port,
+                    login=self._settings.rabbitmq_user,
+                    password=self._settings.rabbitmq_password,
+                    virtualhost=self._settings.rabbitmq_vhost,
+                    client_properties={"connection_name": "fleet-sync"},
+                )
+                await self._setup_consumers()
+                delay = 1.0
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("RabbitMQ connection failed; retrying in %.0fs", delay)
+            finally:
+                self._events_exchange = None
+                connection = self._connection
+                self._connection = None
+                if connection is not None:
+                    try:
+                        await connection.close()
+                    except Exception:
+                        log.exception("Error closing RabbitMQ connection")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30.0)
+
+    async def _setup_consumers(self) -> None:
+        if self._connection is None:
+            raise BrokerUnavailable("RabbitMQ is not connected")
+        if self._on_masterdata_handler is None or self._on_gateway_event_handler is None:
+            raise RuntimeError("RabbitMQ consumers are missing their handlers")
+
+        publish_channel = await self._connection.channel(publisher_confirms=True)
+        self._events_exchange = await publish_channel.declare_exchange(
+            "platform.events", ExchangeType.TOPIC, durable=True
+        )
+
+        consume_channel = await self._connection.channel()
+        await consume_channel.set_qos(prefetch_count=50)
+
+        masterdata_exchange = await consume_channel.declare_exchange(
+            "platform.masterdata", ExchangeType.TOPIC, durable=True
+        )
+        dead_exchange = await consume_channel.declare_exchange(
+            "platform.dead", ExchangeType.TOPIC, durable=True
+        )
+        dead_queue = await consume_channel.declare_queue("platform.dead-letter", durable=True)
+        await dead_queue.bind(dead_exchange, routing_key="#")
+
+        masterdata_queue = await consume_channel.declare_queue(
+            "fleet-sync.masterdata",
+            durable=True,
+            arguments={"x-dead-letter-exchange": "platform.dead"},
+        )
+        await masterdata_queue.bind(masterdata_exchange, routing_key="masterdata.#")
+        await masterdata_queue.consume(self._on_masterdata)
+
+        gateway_exchange = await consume_channel.declare_exchange(
+            "gateway.events", ExchangeType.TOPIC, durable=True
+        )
+        gateway_queue = await consume_channel.declare_queue(
+            "fleet-sync.gateway-events", durable=True
+        )
+        await gateway_queue.bind(gateway_exchange, routing_key="#")
+        await gateway_queue.consume(self._on_gateway_event)
+        log.info("RabbitMQ consumers are ready")
+
+    async def publish_point_event(
+        self,
+        *,
+        event_id: UUID,
+        point_id: UUID,
+        event_type: str,
+        occurred_at: datetime,
+        received_at: datetime,
+        data: dict[str, Any],
+    ) -> None:
+        exchange = self._events_exchange
+        if exchange is None:
+            raise BrokerUnavailable("RabbitMQ publisher is not ready")
+        routing_key = f"point.{event_type}"
+        message = Message(
+            body=json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+            content_type="application/json",
+            message_id=str(event_id),
+            headers={
+                "point_id": str(point_id),
+                "occurred_at": occurred_at.isoformat(),
+                "received_at": received_at.isoformat(),
+            },
+            delivery_mode=DeliveryMode.PERSISTENT,
+        )
+        try:
+            await asyncio.wait_for(
+                exchange.publish(message, routing_key=routing_key, mandatory=True),
+                timeout=self._settings.publish_timeout_seconds,
+            )
+        except Exception as error:
+            raise BrokerUnavailable("RabbitMQ did not confirm point event") from error
+
+    async def _on_masterdata(self, message: aio_pika.IncomingMessage) -> None:
+        try:
+            payload = json.loads(message.body)
+            if not isinstance(payload, dict):
+                raise InvalidMasterdata("message body must be an object")
+            if not message.message_id:
+                raise InvalidMasterdata("AMQP message_id is required for deduplication")
+            UUID(message.message_id)
+        except (json.JSONDecodeError, UnicodeDecodeError, InvalidMasterdata, ValueError) as error:
+            log.error("Rejecting malformed masterdata message: %s", error)
+            await message.reject(requeue=False)
+            return
+
+        try:
+            if self._on_masterdata_handler is None:
+                raise RuntimeError("masterdata handler is not configured")
+            await self._on_masterdata_handler(message.message_id, payload)
+        except InvalidMasterdata as error:
+            log.error("Rejecting invalid masterdata message id=%s: %s", message.message_id, error)
+            await message.reject(requeue=False)
+            return
+        except Exception:
+            log.exception("Masterdata processing failed; message will be requeued")
+            await message.nack(requeue=True)
+            return
+        await message.ack()
+
+    async def _on_gateway_event(self, message: aio_pika.IncomingMessage) -> None:
+        try:
+            event = gateway_mq_pb2.GatewayEvent.FromString(message.body)
+        except DecodeError:
+            log.exception("Rejecting malformed gateway event")
+            await message.reject(requeue=False)
+            return
+
+        try:
+            if self._on_gateway_event_handler is None:
+                raise RuntimeError("gateway event handler is not configured")
+            await self._on_gateway_event_handler(event)
+        except Exception:
+            log.exception("Gateway event processing failed; message will be requeued")
+            await message.nack(requeue=True)
+            return
+        await message.ack()
