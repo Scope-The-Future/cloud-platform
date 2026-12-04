@@ -1,63 +1,453 @@
-"""Fleet Sync (MVP): подготовка и активация точек. Контракт — fleet_sync_api.md."""
+"""WS-шлюз gateway-ws. Формат сообщений — Protobuf (proto/gateway_ws.proto, proto/gateway_mq.proto).
+
+Шлюз — сигнальный канал: данные идут по REST, здесь только «разбудить».
+Состояние — реестр point_id -> соединение (MVP: одна реплика, uvicorn --workers 1).
+Недоставленное хранит Fleet Sync, не шлюз.
+"""
 import asyncio
 import contextlib
+import hashlib
+import hmac
+import ipaddress
+import json
 import logging
 import os
-from collections.abc import AsyncIterator
+import socket
+import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from uuid import UUID
 
-from fastapi import FastAPI
+import httpx
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from fastapi import (Depends, FastAPI, Header, HTTPException, WebSocket,
+                     WebSocketDisconnect)
+from fastapi.responses import JSONResponse
+from google.protobuf.json_format import MessageToDict
+from google.protobuf.message import DecodeError
+from pydantic import BaseModel, Field
 
-from app.api.routes import router
-from app.core.errors import install_handlers
-from app.infrastructure import wg_client
-from app.infrastructure.config import RECONCILE_SEC
-from app.db.database import engine, session_factory
-from app.db.models import Base
+from . import gateway_mq_pb2 as mq_pb
+from . import gateway_ws_pb2 as ws_pb
+from .api.routes import router as fleet_router
+from .core.errors import ApiError
+from .core.service import FleetSyncService
+from .core.settings import Settings
+from .db.database import dispose_database, engine, session_factory
+from .infrastructure.rabbitmq import RabbitMQ
+from .infrastructure.repositories import PointRepository
+from .mq import Mq
+
+# ---------- конфигурация ----------
+HEARTBEAT_SEC = int(os.getenv("HEARTBEAT_SEC", "30"))
+MISSED_PINGS = int(os.getenv("MISSED_PINGS", "3"))          # сколько интервалов тишины терпим
+HELLO_TIMEOUT_SEC = float(os.getenv("HELLO_TIMEOUT_SEC", "10"))
+SEND_TIMEOUT_SEC = float(os.getenv("SEND_TIMEOUT_SEC", "5"))
+DEV_MODE = os.getenv("DEV_MODE", "0") == "1"                 # по умолчанию ВЫКЛ
+TOKENS: dict[str, str] = json.loads(os.getenv("TOKENS_JSON") or "{}")
+# point_id -> sha256(token) в hex. Потом — из Fleet Sync (см. get_token_hash).
+INTERNAL_TOKEN = os.getenv("INTERNAL_TOKEN", "")             # секрет для /internal/* и вызовов в Fleet Sync
+FLEET_SYNC_URL = os.getenv("FLEET_SYNC_URL", "").rstrip("/")
+FLEET_EVENTS_PATH = os.getenv("FLEET_EVENTS_PATH", "/internal/gateway/events")  # запасной HTTP-путь, сверить
+ALLOWED_NETS = [ipaddress.ip_network(n.strip())
+                for n in os.getenv("ALLOWED_NETS", "").split(",") if n.strip()]
+# ALLOWED_NETS — подсеть VPN, напр. "10.8.0.0/24". Пусто = проверка выключена.
+GATEWAY_ID = os.getenv("GATEWAY_ID", socket.gethostname())
+PROTOCOL_VERSION = 1
+
+CLOSE_REPLACED = 4000
+CLOSE_HEARTBEAT = 4001
+CLOSE_RESTART = 1012
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("fleet-sync")
+log = logging.getLogger("gateway-ws")
+
+http: httpx.AsyncClient | None = None
 
 
-async def reconcile_loop() -> None:
-    """wg set не переживает перезагрузку wg-хоста: на старте и затем периодически
-    добавляем в wg0 недостающих peers у точек в статусах provisioned/active (идемпотентно)."""
+# ---------- кадры Protobuf ----------
+# Пустые под-сообщения (Ping/Pong) задаём через SetInParent(): конструктор с пустым
+# сообщением не гарантирует, что вариант oneof окажется выбранным.
+def ping_frame() -> "ws_pb.Frame":
+    f = ws_pb.Frame()
+    f.ping.SetInParent()
+    return f
+
+
+def pong_frame() -> "ws_pb.Frame":
+    f = ws_pb.Frame()
+    f.pong.SetInParent()
+    return f
+
+
+def error_frame(code: int, message: str = "") -> "ws_pb.Frame":
+    f = ws_pb.Frame()
+    f.error.SetInParent()
+    f.error.code = code
+    f.error.message = message
+    return f
+
+
+def hello_ok_frame() -> "ws_pb.Frame":
+    f = ws_pb.Frame()
+    f.hello_ok.server_time_unix_ms = int(time.time() * 1000)
+    f.hello_ok.heartbeat_sec = HEARTBEAT_SEC
+    return f
+
+
+def update_frame(kind: str, version: int | None, notice_id: str) -> "ws_pb.Frame":
+    f = ws_pb.Frame()
+    f.update_available.kind = kind
+    f.update_available.notice_id = notice_id
+    if version is not None:
+        f.update_available.version = version
+    return f
+
+
+# ---------- события вверх (Fleet Sync) ----------
+def new_event() -> "mq_pb.GatewayEvent":
+    return mq_pb.GatewayEvent(gateway_id=GATEWAY_ID, ts_unix_ms=int(time.time() * 1000))
+
+
+def online_event(point_id: str) -> "mq_pb.GatewayEvent":
+    ev = new_event()
+    ev.point_online.point_id = point_id
+    return ev
+
+
+def offline_event(point_id: str) -> "mq_pb.GatewayEvent":
+    ev = new_event()
+    ev.point_offline.point_id = point_id
+    return ev
+
+
+def outbox_ready_event(point_id: str, count: int) -> "mq_pb.GatewayEvent":
+    ev = new_event()
+    ev.point_outbox_ready.point_id = point_id
+    ev.point_outbox_ready.count = count
+    return ev
+
+
+# ---------- соединения ----------
+@dataclass(eq=False)
+class Conn:
+    ws: WebSocket
+    point_id: str
+    last_seen: float = field(default_factory=time.monotonic)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # один send за раз
+
+    async def send(self, frame: "ws_pb.Frame") -> None:
+        async with self.lock:
+            await asyncio.wait_for(self.ws.send_bytes(frame.SerializeToString()), SEND_TIMEOUT_SEC)
+
+    async def close(self, code: int, reason: str = "") -> None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self.ws.close(code=code, reason=reason), SEND_TIMEOUT_SEC)
+
+
+connections: dict[str, Conn] = {}
+
+
+# ---------- авторизация ----------
+async def get_token_hash(point_id: str) -> str | None:
+    """Load an active point token hash, retaining env hashes for legacy/dev points."""
+    try:
+        point_uuid = UUID(point_id)
+    except ValueError:
+        return TOKENS.get(point_id)
+
+    async with session_factory() as session:
+        point = await PointRepository(session).get(point_uuid)
+    if point is not None:
+        return point.point_token_hash if point.status == "active" else None
+    return TOKENS.get(point_id)
+
+
+async def check_token(point_id: str, token: str) -> bool:
+    if DEV_MODE and token == "dev":
+        return True
+    expected = await get_token_hash(point_id)
+    if not expected:
+        return False
+    actual = hashlib.sha256(token.encode()).hexdigest()
+    return hmac.compare_digest(actual, expected)
+
+
+def ip_allowed(ws: WebSocket) -> bool:
+    if not ALLOWED_NETS:
+        return True
+    if ws.client is None:
+        return False
+    try:
+        ip = ipaddress.ip_address(ws.client.host)
+    except ValueError:
+        return False
+    return any(ip in net for net in ALLOWED_NETS)
+
+
+def require_internal(x_internal_token: str = Header(default="")) -> None:
+    if DEV_MODE and not INTERNAL_TOKEN:
+        return
+    if not hmac.compare_digest(x_internal_token.encode(), INTERNAL_TOKEN.encode()):
+        raise HTTPException(status_code=401, detail="bad internal token")
+
+
+# ---------- вызовы вверх в Fleet Sync ----------
+async def emit(ev: "mq_pb.GatewayEvent") -> None:
+    """Событие -> Fleet Sync. Сначала RabbitMQ (Protobuf); если он выключен или недоступен —
+    запасной HTTP-хук (JSON-представление того же сообщения). Ошибку не пробрасываем:
+    Fleet Sync сверится сам (GET /internal/connections и таймер точки)."""
+    if await mq.publish_event(ev):
+        return
+    payload = MessageToDict(ev, preserving_proto_field_name=True)
+    if not FLEET_SYNC_URL or http is None:
+        log.log(logging.WARNING if mq.enabled else logging.INFO,
+                "[событие не доставлено в Fleet Sync] %s", payload)
+        return
+    try:
+        r = await http.post(FLEET_SYNC_URL + FLEET_EVENTS_PATH, json=payload,
+                            headers={"X-Internal-Token": INTERNAL_TOKEN})
+        r.raise_for_status()
+    except Exception as e:
+        log.warning("fleet-sync event %s failed: %s", payload, e)
+
+
+async def deliver_notice(point_id: str, kind: str, version: int | None, notice_id: str) -> dict:
+    """Общий путь доставки сигнала вниз: для RabbitMQ и для POST /internal/notify."""
+    conn = connections.get(point_id)
+    if conn is None:
+        return {"delivered": False, "reason": "offline"}  # Fleet Sync оставит в очереди
+    try:
+        await conn.send(update_frame(kind, version, notice_id))
+    except Exception as e:
+        log.warning("point=%s notify failed: %s", point_id, e)
+        await conn.close(CLOSE_HEARTBEAT, "send failed")
+        return {"delivered": False, "reason": "send_failed"}
+    return {"delivered": True}
+
+
+mq = Mq(deliver=deliver_notice, gateway_id=GATEWAY_ID)
+
+
+# ---------- heartbeat ----------
+async def _check_one(conn: Conn) -> None:
+    if time.monotonic() - conn.last_seen > HEARTBEAT_SEC * MISSED_PINGS:
+        log.info("point=%s heartbeat timeout, closing", conn.point_id)
+        await conn.close(CLOSE_HEARTBEAT, "heartbeat timeout")
+        return
+    try:
+        await conn.send(ping_frame())
+    except Exception:
+        log.info("point=%s ping failed, closing", conn.point_id)
+        await conn.close(CLOSE_HEARTBEAT, "ping failed")
+
+
+async def heartbeat() -> None:
     while True:
+        await asyncio.sleep(HEARTBEAT_SEC)
         try:
-            async with session_factory() as session:
-                rows = await session.execute(text(
-                    "SELECT wg_public_key, host(vpn_ip) AS ip FROM points "
-                    "WHERE status IN ('provisioned','active') "
-                    "AND wg_public_key IS NOT NULL AND vpn_ip IS NOT NULL"
-                ))
-            ok = await wg_client.reconcile_peers([(row.wg_public_key, row.ip) for row in rows])
+            await asyncio.gather(*(_check_one(c) for c in list(connections.values())))
         except Exception:
-            log.exception("reconcile failed")
-            ok = False
-        await asyncio.sleep(RECONCILE_SEC if ok else 30)
+            log.exception("heartbeat iteration failed")
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-    task = asyncio.create_task(reconcile_loop())
-    yield
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
-    await engine.dispose()
+async def lifespan(_: FastAPI):
+    global http
+    if not DEV_MODE and not INTERNAL_TOKEN:
+        raise RuntimeError("INTERNAL_TOKEN обязателен, если DEV_MODE выключен")
+    if not DEV_MODE and not ALLOWED_NETS:
+        raise RuntimeError("ALLOWED_NETS обязателен, если DEV_MODE выключен")
+    fleet_settings = Settings.from_env()
+    fleet_settings.validate()
+    http = httpx.AsyncClient(timeout=3.0)
+    mq_task = asyncio.create_task(mq.run()) if mq.enabled else None
+    hb_task = asyncio.create_task(heartbeat())
+    fleet_mq = RabbitMQ(fleet_settings)
+    fleet_service = FleetSyncService(
+        fleet_settings, session_factory, fleet_mq, http
+    )
+    fleet_mq.set_handlers(
+        fleet_service.ingest_masterdata,
+        fleet_service.handle_gateway_event,
+    )
+    app.state.fleet_settings = fleet_settings
+    app.state.fleet_rabbitmq = fleet_mq
+    app.state.fleet_service = fleet_service
+    fleet_tasks = [
+        asyncio.create_task(fleet_mq.run()),
+        asyncio.create_task(fleet_service.run_delivery_worker()),
+        asyncio.create_task(fleet_service.run_outbox_reconciler()),
+        asyncio.create_task(fleet_service.run_gateway_reconciler()),
+        asyncio.create_task(fleet_service.run_retention_cleanup()),
+    ]
+    try:
+        yield
+    finally:
+        hb_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await hb_task
+        # Close points before stopping RabbitMQ so their offline events can be published.
+        await asyncio.gather(
+            *(c.close(CLOSE_RESTART, "server restart") for c in list(connections.values()))
+        )
+        for _ in range(30):
+            if not connections:
+                break
+            await asyncio.sleep(0.1)
+        for task in fleet_tasks:
+            task.cancel()
+        if mq_task is not None:
+            mq_task.cancel()
+        await asyncio.gather(
+            *fleet_tasks,
+            *([mq_task] if mq_task is not None else []),
+            return_exceptions=True,
+        )
+        await http.aclose()
+        await dispose_database()
 
 
-app = FastAPI(title="fleet-sync", lifespan=lifespan)
-install_handlers(app)
-app.include_router(router)
+app = FastAPI(title="gateway-ws", lifespan=lifespan)
+app.include_router(fleet_router)
+
+
+@app.exception_handler(ApiError)
+async def handle_api_error(_, error: ApiError) -> JSONResponse:
+    return JSONResponse(
+        status_code=error.status_code,
+        content={"error_code": error.error_code, "message": error.message},
+    )
+
+
+# ---------- WebSocket ----------
+async def read_hello(ws: WebSocket) -> "ws_pb.Hello | None":
+    try:
+        data = await asyncio.wait_for(ws.receive_bytes(), HELLO_TIMEOUT_SEC)
+        frame = ws_pb.Frame.FromString(data)
+    except (asyncio.TimeoutError, WebSocketDisconnect, KeyError, TypeError, DecodeError):
+        return None   # таймаут, обрыв, текстовый кадр или не protobuf
+    if frame.WhichOneof("body") != "hello":
+        return None
+    return frame.hello
+
+
+async def reject(ws: WebSocket, code: int, message: str = "") -> None:
+    with contextlib.suppress(Exception):
+        await ws.send_bytes(error_frame(code, message).SerializeToString())
+        await ws.close(code=1008)
+
+
+@app.websocket("/ws/v1")
+async def ws_endpoint(ws: WebSocket):
+    if not ip_allowed(ws):
+        await ws.close(code=1008)  # до accept -> HTTP 403
+        return
+    await ws.accept()
+
+    hello = await read_hello(ws)
+    if hello is None:
+        await reject(ws, ws_pb.ERROR_CODE_BAD_MESSAGE, "ожидался бинарный кадр Frame{hello}")
+        return
+    if hello.protocol_version != PROTOCOL_VERSION:
+        await reject(ws, ws_pb.ERROR_CODE_UNSUPPORTED_VERSION, f"поддерживается версия {PROTOCOL_VERSION}")
+        return
+    try:
+        token_valid = bool(hello.point_id) and await check_token(hello.point_id, hello.token)
+    except SQLAlchemyError:
+        log.exception("point=%s token lookup failed", hello.point_id)
+        await reject(ws, ws_pb.ERROR_CODE_INTERNAL, "ошибка проверки токена")
+        return
+    if not token_valid:
+        await reject(ws, ws_pb.ERROR_CODE_AUTH_FAILED)
+        return
+    point_id = hello.point_id
+
+    conn = Conn(ws=ws, point_id=point_id)
+    old = connections.get(point_id)
+    connections[point_id] = conn            # реестр меняем ДО закрытия старого
+    try:
+        if old is not None:
+            log.info("point=%s replaced old connection", point_id)
+            await old.close(CLOSE_REPLACED, "replaced by new connection")
+
+        await conn.send(hello_ok_frame())
+        log.info("point=%s online", point_id)
+        await emit(online_event(point_id))
+
+        while True:
+            try:
+                frame = ws_pb.Frame.FromString(await ws.receive_bytes())
+            except (KeyError, TypeError, DecodeError):  # текстовый кадр или не protobuf
+                await conn.send(error_frame(ws_pb.ERROR_CODE_BAD_MESSAGE, "ожидался бинарный Frame"))
+                continue
+            conn.last_seen = time.monotonic()
+            match frame.WhichOneof("body"):
+                case "pong":
+                    pass
+                case "ping":
+                    await conn.send(pong_frame())
+                case "outbox_ready":
+                    # данные точка пошлёт по REST сама (TrySync); тут только сигнал вверх
+                    await emit(outbox_ready_event(point_id, frame.outbox_ready.count))
+                case _:
+                    await conn.send(error_frame(ws_pb.ERROR_CODE_BAD_MESSAGE, "неподдерживаемый кадр"))
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        log.exception("point=%s handler failed", point_id)
+    finally:
+        # offline шлём только если это соединение всё ещё актуальное;
+        # иначе точка уже переподключилась, и offline затёр бы её online
+        if connections.get(point_id) is conn:
+            del connections[point_id]
+            log.info("point=%s offline", point_id)
+            await emit(offline_event(point_id))
+
+
+# ---------- внутренний API (для Fleet Sync; JSON — запасной путь, основной — RabbitMQ) ----------
+class Notify(BaseModel):
+    point_id: str = Field(min_length=1)
+    kind: str = Field(min_length=1)
+    version: int | None = None
+    notice_id: str = Field(min_length=1)
+
+
+@app.post("/internal/notify", dependencies=[Depends(require_internal)])
+async def notify(body: Notify) -> dict:
+    return await deliver_notice(body.point_id, body.kind, body.version, body.notice_id)
+
+
+@app.get("/internal/connections", dependencies=[Depends(require_internal)])
+async def list_connections() -> dict:
+    # Fleet Sync вызывает после своего рестарта и по gateway.started, чтобы сверить, кто online
+    return {"points": sorted(connections)}
 
 
 @app.get("/healthz")
-async def healthz() -> dict[str, bool]:
-    async with session_factory() as session:
-        await session.execute(text("SELECT 1"))
-    return {"ok": True}
+async def healthz() -> JSONResponse:
+    database_status = "connected"
+    try:
+        async with engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        log.exception("database health check failed")
+        database_status = "unavailable"
+    fleet_mq_status = app.state.fleet_rabbitmq.status
+    ok = (
+        database_status == "connected"
+        and fleet_mq_status == "connected"
+        and (not mq.enabled or mq.status == "connected")
+    )
+    return JSONResponse(
+        status_code=200 if ok else 503,
+        content={
+            "ok": ok,
+            "connections": len(connections),
+            "mq": mq.status,
+            "fleet_sync_mq": fleet_mq_status,
+            "database": database_status,
+        },
+    )

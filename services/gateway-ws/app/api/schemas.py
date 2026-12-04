@@ -1,47 +1,86 @@
-"""Pydantic request and response schemas."""
+from datetime import datetime
+from typing import Any
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    IPvAnyAddress,
+    field_validator,
+)
 
 
-class PointCreateRequest(BaseModel):
-    """Input for creating a restaurant point."""
+class OutboxEventRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-    model_config = ConfigDict(json_schema_extra={"example": {"name": "Точка №1", "address": "ул. Примерная, 1"}})
+    event_id: UUID
+    type: str = Field(max_length=100)
+    occurred_at: datetime
+    data: dict[str, Any]
 
-    name: str = Field(min_length=1)
-    address: str = Field(min_length=1)
+    @field_validator("occurred_at")
+    @classmethod
+    def require_timezone(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("occurred_at must include a timezone")
+        return value
 
 
-class PointCreateResponse(BaseModel):
-    """Created point response."""
+class OutboxRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-    point_id: str
+    point_id: UUID
+    events: list[OutboxEventRequest] = Field(min_length=1)
+
+    @field_validator("events")
+    @classmethod
+    def require_unique_event_ids(
+        cls, events: list[OutboxEventRequest]
+    ) -> list[OutboxEventRequest]:
+        event_ids = [event.event_id for event in events]
+        if len(event_ids) != len(set(event_ids)):
+            raise ValueError("events must have unique event_id values")
+        return events
+
+
+class OutboxResult(BaseModel):
+    event_id: UUID
     status: str
+    error_code: str | None = None
 
 
-class CodeRequest(BaseModel):
-    """Optional provisioning-code lifetime."""
-
-    ttl_hours: int | None = Field(default=None, ge=1, le=72)
+class OutboxResponse(BaseModel):
+    results: list[OutboxResult]
 
 
-class CodeResponse(BaseModel):
-    """One-time provisioning code."""
+class PointProvisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-    code: str
-    expires_at: str
-
-
-class ProvisionRequest(BaseModel):
-    """Input for preparing a point."""
-
-    point_id: str
-    code: str
-    wg_public_key: str
+    point_id: UUID
+    vpn_ip: IPvAnyAddress
+    gateway_id: str = Field(min_length=1, max_length=128)
 
 
-class ActivateRequest(BaseModel):
-    """Input for activating a point through the VPN."""
+class PointProvisionResponse(BaseModel):
+    point_id: UUID
+    point_token: str
+    push_token: str
 
-    point_id: str
-    activation_token: str
+
+class GatewayEventRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    gateway_id: str = Field(min_length=1, max_length=128)
+    ts_unix_ms: int = Field(ge=0)
+
+
+class PointUpdateResult(BaseModel):
+    update_id: int
+    status: str
+    error_code: str | None = None
+
+
+class PointUpdateResponse(BaseModel):
+    results: list[PointUpdateResult]
+

@@ -1,109 +1,90 @@
-"""HTTP endpoints for point provisioning and activation."""
+import ipaddress
 
-import time
-from collections import defaultdict, deque
-
-from fastapi import APIRouter, Depends, Header, Request
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Header, Request
+from pydantic import ValidationError
 
 from app.api.schemas import (
-    ActivateRequest,
-    CodeRequest,
-    CodeResponse,
-    PointCreateRequest,
-    PointCreateResponse,
-    ProvisionRequest,
+    GatewayEventRequest,
+    OutboxRequest,
+    OutboxResponse,
+    PointProvisionRequest,
+    PointProvisionResponse,
 )
 from app.core.errors import ApiError
-from app.core.point_service import PointService
-from app.db.database import get_database_session
-from app.infrastructure.config import ADMIN_TOKEN, PROVISION_RATE_PER_MIN
-from app.core.core import secrets_equal
+from app.core.security import internal_token_matches
 
-router = APIRouter(prefix="/api/v1")
-_hits: dict[str, deque[float]] = defaultdict(deque)
+router = APIRouter()
 
 
-async def require_admin(authorization: str = Header(default="")) -> None:
-    """Authenticate the temporary static administrator token."""
-    scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not token or not secrets_equal(token, ADMIN_TOKEN):
-        raise ApiError(401, "unauthorized")
+def _internal_auth(request: Request, token: str) -> None:
+    settings = request.app.state.fleet_settings
+    if settings.dev_mode and not settings.internal_token:
+        return
+    if not internal_token_matches(token, settings.internal_token):
+        raise ApiError(401, "bad_internal_token", "токен внутреннего API некорректен")
 
 
-def rate_limit(ip: str) -> None:
-    """Apply an in-memory provisioning rate limit to one worker."""
-    now = time.monotonic()
-    requests = _hits[ip]
-    while requests and now - requests[0] > 60:
-        requests.popleft()
-    if len(requests) >= PROVISION_RATE_PER_MIN:
-        raise ApiError(429, "rate_limited", "слишком много запросов, повторите позже")
-    requests.append(now)
+@router.post("/api/v1/outbox", response_model=OutboxResponse)
+async def receive_outbox(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> OutboxResponse:
+    settings = request.app.state.fleet_settings
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > settings.max_outbox_body_bytes:
+                raise ApiError(413, "too_many_events", "тело запроса превышает допустимый размер")
+        except ValueError as error:
+            raise ApiError(400, "invalid_body", "некорректный Content-Length") from error
 
+    chunks: list[bytes] = []
+    received_bytes = 0
+    async for chunk in request.stream():
+        received_bytes += len(chunk)
+        if received_bytes > settings.max_outbox_body_bytes:
+            raise ApiError(413, "too_many_events", "тело запроса превышает допустимый размер")
+        chunks.append(chunk)
+    raw_body = b"".join(chunks)
+    try:
+        body = OutboxRequest.model_validate_json(raw_body)
+    except (ValidationError, ValueError) as error:
+        raise ApiError(400, "invalid_body", "тело запроса не соответствует контракту") from error
 
-def client_ip(request: Request) -> str:
-    """Return the direct peer address of the request."""
-    return request.client.host if request.client else ""
+    source_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    if request.client is not None:
+        try:
+            source_ip = ipaddress.ip_address(request.client.host)
+        except ValueError:
+            source_ip = None
+    results = await request.app.state.fleet_service.receive_outbox(
+        body, authorization, source_ip
+    )
+    return OutboxResponse(results=results)
 
 
 @router.post(
-    "/admin/points",
+    "/internal/points",
+    response_model=PointProvisionResponse,
     status_code=201,
-    response_model=PointCreateResponse,
-    dependencies=[Depends(require_admin)],
-    summary="Create a restaurant point",
 )
-async def create_point(
-    body: PointCreateRequest,
-    session: AsyncSession = Depends(get_database_session),
-) -> PointCreateResponse:
-    """Create a registered restaurant point."""
-    result = await PointService(session).create_point(body.name, body.address)
-    return PointCreateResponse(**result)
-
-
-@router.post(
-    "/admin/points/{point_id}/code",
-    status_code=201,
-    response_model=CodeResponse,
-    dependencies=[Depends(require_admin)],
-    summary="Issue a one-time provisioning code",
-)
-async def issue_code(
-    point_id: str,
-    body: CodeRequest = CodeRequest(),
-    session: AsyncSession = Depends(get_database_session),
-) -> CodeResponse:
-    """Issue a code that is stored only by its HMAC hash."""
-    result = await PointService(session).issue_code(point_id, body.ttl_hours)
-    return CodeResponse(**result)
-
-
-@router.post("/provision", summary="Provision a restaurant point")
-async def provision(
-    body: ProvisionRequest,
+async def provision_point(
+    body: PointProvisionRequest,
     request: Request,
-    session: AsyncSession = Depends(get_database_session),
-) -> dict[str, object]:
-    """Allocate VPN configuration and activate the provisioning code."""
-    rate_limit(client_ip(request))
-    return await PointService(session).provision(
-        body.point_id,
-        body.code,
-        body.wg_public_key,
-    )
+    x_internal_token: str = Header(default=""),
+) -> PointProvisionResponse:
+    _internal_auth(request, x_internal_token)
+    return await request.app.state.fleet_service.provision_point(body)
 
 
-@router.post("/activate", summary="Activate a provisioned restaurant point")
-async def activate(
-    body: ActivateRequest,
+@router.post("/internal/gateway/events")
+async def gateway_event_fallback(
+    body: GatewayEventRequest,
     request: Request,
-    session: AsyncSession = Depends(get_database_session),
-) -> dict[str, str]:
-    """Confirm activation from an address in the VPN subnet."""
-    return await PointService(session).activate(
-        body.point_id,
-        body.activation_token,
-        client_ip(request),
-    )
+    x_internal_token: str = Header(default=""),
+) -> dict[str, bool]:
+    _internal_auth(request, x_internal_token)
+    await request.app.state.fleet_service.handle_gateway_event_payload(body.model_dump())
+    return {"accepted": True}
+
+
