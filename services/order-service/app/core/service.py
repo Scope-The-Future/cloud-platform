@@ -1,0 +1,613 @@
+from __future__ import annotations
+
+import hashlib
+import os
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+from uuid import UUID, uuid4
+
+import httpx
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.schemas import CreateOrderRequest
+from app.db.models import (
+    OnlineOrder,
+    OnlineOrderItem,
+    OnlineOrderItemModifier,
+    OrderOutbox,
+)
+from app.infrastructure.repositories import OrderRepository
+
+from .errors import ApiError
+
+
+PAY_DEADLINE_SECONDS = int(os.getenv("PAY_DEADLINE_SECONDS", "900"))
+CONFIRM_DEADLINE_SECONDS = int(
+    os.getenv("CONFIRM_DEADLINE_SECONDS", "900")
+)
+DEV_MODE = os.getenv("DEV_MODE", "1") == "1"
+MENU_SERVICE_URL = os.getenv(
+    "RESTAURANT_MENU_SERVICE_URL",
+    "http://localhost:8002",
+).rstrip("/")
+PAYMENT_SERVICE_URL = os.getenv("PAYMENT_SERVICE_URL", "").rstrip("/")
+
+DEV_MENU: dict[str, dict[str, Any]] = {
+    "dish-1": {
+        "dish_id": "dish-1",
+        "can_deliver": True,
+        "is_available": True,
+        "stop_list": False,
+        "base_price": 100,
+        "modifier_options": [
+            {"id": "option-1", "price_delta": 20},
+        ],
+    },
+    "dish-stop": {
+        "dish_id": "dish-stop",
+        "can_deliver": True,
+        "is_available": True,
+        "stop_list": True,
+        "base_price": 100,
+    },
+}
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def money(value: Decimal) -> float:
+    return float(value.quantize(Decimal("0.01")))
+
+
+def decimal(value: Any) -> Decimal:
+    return Decimal(str(value))
+
+
+def iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value else None
+
+
+def serialize_order(order: OnlineOrder) -> dict[str, Any]:
+    items: list[dict[str, Any]] = []
+    for item in order.items:
+        items.append(
+            {
+                "dish_id": item.dish_id,
+                "quantity": item.quantity,
+                "unit_price": money(item.unit_price),
+                "modifiers": [
+                    {
+                        "option_id": str(modifier.option_id),
+                        "price_delta": money(modifier.price_delta),
+                    }
+                    for modifier in item.modifiers
+                ],
+                "line_total": money(item.line_total),
+            }
+        )
+    return {
+        "id": str(order.id),
+        "guest_id": order.guest_id,
+        "point_id": order.point_id,
+        "status": order.status,
+        "payment_status": order.payment_status,
+        "currency": order.currency,
+        "total": money(order.total),
+        "pay_deadline": iso(order.pay_deadline),
+        "confirm_deadline": iso(order.confirm_deadline),
+        "cancel_reason": order.cancel_reason,
+        "created_at": iso(order.created_at),
+        "updated_at": iso(order.updated_at),
+        "items": items,
+    }
+
+
+class OrderService:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+        self._repository = OrderRepository(session)
+
+    async def create_order(
+        self,
+        guest_id: str,
+        idempotency_key: str,
+        payload: CreateOrderRequest,
+        request_hash: str,
+    ) -> tuple[dict[str, Any], int]:
+        async with self._session.begin():
+            existing = await self._repository.get_by_idempotency(
+                guest_id,
+                idempotency_key,
+            )
+        if existing:
+            if existing.request_hash != request_hash:
+                raise ApiError(
+                    409,
+                    "idempotency_conflict",
+                    "Idempotency-Key is already used with another body",
+                )
+            return serialize_order(existing), 200
+
+        menu = await self._fetch_menu(payload.point_id)
+        if menu.get("not_found"):
+            raise ApiError(
+                404,
+                "point_not_found",
+                "Point does not exist or does not accept online orders",
+            )
+        if not menu.get("accepts_online_orders", True):
+            raise ApiError(
+                404,
+                "point_not_found",
+                "Point does not accept online orders",
+            )
+
+        unavailable: list[dict[str, str]] = []
+        order_items: list[OnlineOrderItem] = []
+        total = Decimal("0")
+        for requested in payload.items:
+            menu_item = menu["items"].get(requested.dish_id)
+            if not menu_item:
+                unavailable.append(
+                    {"dish_id": requested.dish_id, "reason": "not_in_menu"}
+                )
+                continue
+            if menu_item.get("can_deliver") is False:
+                unavailable.append(
+                    {"dish_id": requested.dish_id, "reason": "not_deliverable"}
+                )
+                continue
+            if menu_item.get("stop_list") is True:
+                unavailable.append(
+                    {"dish_id": requested.dish_id, "reason": "stop_list"}
+                )
+                continue
+            if menu_item.get("is_available") is False:
+                unavailable.append(
+                    {"dish_id": requested.dish_id, "reason": "not_available"}
+                )
+                continue
+
+            base_price = decimal(
+                menu_item.get("local_price")
+                if menu_item.get("local_price") is not None
+                else menu_item.get("base_price", 0)
+            )
+            options = {
+                str(option.get("id") or option.get("option_id")): option
+                for option in (
+                    menu_item.get("modifier_options")
+                    or menu_item.get("options")
+                    or []
+                )
+            }
+            modifiers: list[OnlineOrderItemModifier] = []
+            modifier_invalid = False
+            for option_id in requested.modifier_option_ids:
+                option = options.get(option_id)
+                if not option:
+                    modifier_invalid = True
+                    break
+                modifiers.append(
+                    OnlineOrderItemModifier(
+                        item_id=uuid4(),
+                        option_id=option_id,
+                        price_delta=decimal(option.get("price_delta", 0)),
+                    )
+                )
+            if modifier_invalid:
+                unavailable.append(
+                    {"dish_id": requested.dish_id, "reason": "modifier_invalid"}
+                )
+                continue
+
+            modifier_delta = sum(
+                (modifier.price_delta for modifier in modifiers),
+                Decimal("0"),
+            )
+            line_total = (base_price + modifier_delta) * requested.quantity
+            item_id = uuid4()
+            for modifier in modifiers:
+                modifier.item_id = item_id
+            order_items.append(
+                OnlineOrderItem(
+                    id=item_id,
+                    dish_id=requested.dish_id,
+                    quantity=requested.quantity,
+                    unit_price=base_price,
+                    line_total=line_total,
+                    modifiers=modifiers,
+                )
+            )
+            total += line_total
+
+        if unavailable:
+            raise ApiError(
+                409,
+                "item_unavailable",
+                "One or more order items are unavailable",
+                unavailable_items=unavailable,
+            )
+
+        created_at = now()
+        order = OnlineOrder(
+            id=uuid4(),
+            guest_id=guest_id,
+            point_id=payload.point_id,
+            status="new",
+            payment_status="pending",
+            total=total,
+            currency="RUB",
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            pay_deadline=created_at + timedelta(seconds=PAY_DEADLINE_SECONDS),
+            confirm_deadline=None,
+            cancel_reason=None,
+            created_at=created_at,
+            updated_at=created_at,
+            items=order_items,
+        )
+        await self._repository.add(order)
+        await self._repository.add_history(order, "guest")
+        try:
+            await self._session.flush()
+        except IntegrityError as exc:
+            raise ApiError(
+                409,
+                "idempotency_conflict",
+                "Idempotency-Key is already used with another body",
+            ) from exc
+        await self._session.commit()
+        return serialize_order(order), 201
+
+    async def get_order(
+        self,
+        order_id: UUID,
+        guest_id: str,
+    ) -> dict[str, Any]:
+        order = await self._repository.get(order_id)
+        self._require_guest(order, guest_id)
+        return serialize_order(order)
+
+    async def list_orders(
+        self,
+        guest_id: str,
+        limit: int,
+        offset: int,
+    ) -> dict[str, Any]:
+        orders = await self._repository.list_for_guest(
+            guest_id,
+            limit,
+            offset,
+        )
+        has_next = len(orders) > limit
+        page = list(orders[:limit])
+        return {
+            "orders": [serialize_order(order) for order in page],
+            "next_cursor": str(offset + limit) if has_next else None,
+        }
+
+    async def start_payment(
+        self,
+        order_id: UUID,
+        guest_id: str,
+    ) -> dict[str, Any]:
+        async with self._session.begin():
+            order = await self._repository.get_for_update(order_id)
+            self._require_guest(order, guest_id)
+            if (
+                order.status != "new"
+                or order.payment_status not in {"pending", "failed"}
+                or now() > order.pay_deadline
+            ):
+                raise ApiError(
+                    409,
+                    "invalid_state",
+                    "Order cannot be paid in its current state",
+                )
+
+            if PAYMENT_SERVICE_URL:
+                try:
+                    async with httpx.AsyncClient() as client:
+                        response = await client.post(
+                            f"{PAYMENT_SERVICE_URL}/api/v1/transactions",
+                            json={
+                                "order_id": str(order.id),
+                                "amount": money(order.total),
+                                "currency": order.currency,
+                            },
+                            timeout=5,
+                        )
+                        response.raise_for_status()
+                        payload = response.json()
+                except httpx.HTTPError as exc:
+                    raise ApiError(
+                        503,
+                        "payment_unavailable",
+                        "Payment service is unavailable",
+                    ) from exc
+            else:
+                payload = {
+                    "transaction_id": str(uuid4()),
+                    "confirmation": {"mode": "stub", "status": "pending"},
+                }
+            order.transaction_id = str(payload["transaction_id"])
+            order.updated_at = now()
+        return {
+            "transaction_id": payload["transaction_id"],
+            "confirmation": payload.get("confirmation", {}),
+        }
+
+    async def cancel_order(
+        self,
+        order_id: UUID,
+        guest_id: str,
+    ) -> dict[str, Any]:
+        async with self._session.begin():
+            order = await self._repository.get_for_update(order_id)
+            self._require_guest(order, guest_id)
+            if order.status != "new":
+                raise ApiError(
+                    409,
+                    "invalid_state",
+                    "Order can be cancelled only before it reaches the point",
+                )
+            order.status = (
+                "closed_cancelled"
+                if order.payment_status != "paid"
+                else "cancelled"
+            )
+            order.cancel_reason = "guest"
+            if order.payment_status == "paid":
+                order.payment_status = "refund_pending"
+            order.updated_at = now()
+            await self._repository.add_history(order, "guest")
+            await self._session.flush()
+        return serialize_order(order)
+
+    async def handle_payment_event(
+        self,
+        message_id: str,
+        event_type: str,
+        order_id: UUID,
+    ) -> None:
+        async with self._session.begin():
+            if await self._repository.history_event_exists(message_id):
+                return
+            order = await self._repository.get_for_update(order_id)
+            if order is None:
+                return
+            if await self._repository.history_event_exists(message_id):
+                return
+            if event_type == "payment.succeeded":
+                if order.status == "new" and order.payment_status in {
+                    "pending",
+                    "failed",
+                }:
+                    order.payment_status = "paid"
+                    order.confirm_deadline = now() + timedelta(
+                        seconds=CONFIRM_DEADLINE_SECONDS
+                    )
+                    await self._add_paid_outbox(order)
+                elif order.status in {"cancelled", "closed_cancelled"}:
+                    order.payment_status = "refund_pending"
+            elif event_type == "payment.failed" and order.status == "new":
+                order.payment_status = "failed"
+            elif event_type == "refund.succeeded":
+                if order.payment_status in {"paid", "refund_pending"}:
+                    order.payment_status = "refunded"
+                    order.status = "closed_cancelled"
+            elif event_type == "refund.failed":
+                order.payment_status = "refund_pending"
+            order.updated_at = now()
+            await self._repository.add_history(order, "payment", message_id)
+
+    async def handle_point_event(
+        self,
+        payload: dict[str, Any],
+    ) -> None:
+        event_id = str(payload["event_id"])
+        async with self._session.begin():
+            if await self._repository.history_event_exists(event_id):
+                return
+            order = await self._repository.get_for_update(UUID(payload["order_id"]))
+            if (
+                order is None
+                or order.point_id != str(payload["point_id"])
+            ):
+                return
+            if await self._repository.history_event_exists(event_id):
+                return
+            rank = {
+                "new": 0,
+                "sent_to_kitchen": 1,
+                "cooking": 2,
+                "ready": 3,
+                "served": 4,
+                "closed": 5,
+                "cancelled": 6,
+                "closed_cancelled": 7,
+            }
+            next_status = str(payload["status"])
+            if next_status not in rank:
+                return
+            if rank[next_status] <= rank.get(order.status, -1):
+                return
+            if order.status == "new" and next_status not in {
+                "sent_to_kitchen",
+                "cancelled",
+            }:
+                return
+            order.status = next_status
+            if next_status == "cancelled":
+                reason = str(payload.get("reason") or "")
+                order.cancel_reason = (
+                    reason
+                    if reason in {"stop_list", "out_of_ingredients"}
+                    else "guest"
+                )
+                if order.payment_status == "paid":
+                    order.payment_status = "refund_pending"
+            order.updated_at = now()
+            await self._repository.add_history(order, "point", event_id)
+
+    async def run_timers(self) -> int:
+        current = now()
+        processed = 0
+        async with self._session.begin():
+            orders = await self._repository.list_due(current)
+            for order in orders:
+                if (
+                    order.payment_status in {"pending", "failed"}
+                    and current > order.pay_deadline
+                ):
+                    order.status = "closed_cancelled"
+                    order.cancel_reason = "payment_timeout"
+                elif (
+                    order.payment_status == "paid"
+                    and order.confirm_deadline
+                    and current > order.confirm_deadline
+                ):
+                    order.status = "cancelled"
+                    order.payment_status = "refund_pending"
+                    order.cancel_reason = "point_timeout"
+                else:
+                    continue
+                order.updated_at = current
+                await self._repository.add_history(order, "timer")
+                processed += 1
+        return processed
+
+    async def list_outbox(self) -> list[dict[str, Any]]:
+        messages = await self._repository.list_outbox()
+        return [
+            {
+                "id": str(message.id),
+                "order_id": str(message.order_id),
+                "exchange": message.exchange,
+                "routing_key": message.routing_key,
+                "message_id": message.message_id,
+                "body": message.body,
+                "created_at": iso(message.created_at),
+                "published_at": iso(message.published_at),
+            }
+            for message in messages
+        ]
+
+    async def _fetch_menu(self, point_id: str) -> dict[str, Any]:
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.get(
+                    f"{MENU_SERVICE_URL}/api/v1/points/{point_id}/menu",
+                    timeout=5,
+                )
+                if response.status_code == 404:
+                    if DEV_MODE:
+                        return {
+                            "accepts_online_orders": True,
+                            "items": DEV_MENU,
+                        }
+                    return {"not_found": True}
+                response.raise_for_status()
+                payload = response.json()
+        except httpx.HTTPError as exc:
+            if DEV_MODE:
+                return {
+                    "accepts_online_orders": True,
+                    "items": DEV_MENU,
+                }
+            raise ApiError(
+                503,
+                "menu_unavailable",
+                "restaurant-menu-service is unavailable",
+            ) from exc
+
+        if isinstance(payload, list):
+            items_payload = payload
+        elif isinstance(payload, dict):
+            items_payload = (
+                payload.get("items")
+                or payload.get("dishes")
+                or []
+            )
+        else:
+            items_payload = []
+        items = {
+            str(item.get("dish_id") or item.get("id")): item
+            for item in items_payload
+            if isinstance(item, dict)
+        }
+        return {
+            "accepts_online_orders": payload.get("accepts_online_orders", True)
+            if isinstance(payload, dict)
+            else True,
+            "items": items,
+        }
+
+    async def _add_paid_outbox(self, order: OnlineOrder) -> None:
+        body = {
+            "kind": "online_order",
+            "version": None,
+            "points": [order.point_id],
+            "payload": {
+                "order_id": str(order.id),
+                "created_at": iso(order.created_at),
+                "total": money(order.total),
+                "payment_status": order.payment_status,
+                "items": [
+                    {
+                        "dish_id": item.dish_id,
+                        "quantity": item.quantity,
+                        "unit_price": money(item.unit_price),
+                        "modifiers": [
+                            {
+                                "option_id": str(modifier.option_id),
+                                "price_delta": money(modifier.price_delta),
+                            }
+                            for modifier in item.modifiers
+                        ],
+                    }
+                    for item in order.items
+                ],
+            },
+        }
+        await self._repository.add_outbox(
+            OrderOutbox(
+                order_id=order.id,
+                exchange="platform.masterdata",
+                routing_key="masterdata.order",
+                message_id=str(order.id),
+                body=body,
+            )
+        )
+
+    def _require_guest(
+        self,
+        order: OnlineOrder | None,
+        guest_id: str,
+    ) -> OnlineOrder:
+        if order is None:
+            raise ApiError(
+                404,
+                "order_not_found",
+                "Order not found",
+            )
+        if order.guest_id != guest_id:
+            raise ApiError(
+                403,
+                "forbidden",
+                "Order belongs to another guest",
+            )
+        return order
+
+    @staticmethod
+    def _is_uuid(value: str) -> bool:
+        try:
+            UUID(value)
+            return True
+        except ValueError:
+            return False
