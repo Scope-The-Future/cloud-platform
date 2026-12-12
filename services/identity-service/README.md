@@ -1,6 +1,6 @@
 # Identity сервис
 
-Сервис управляет ключами JWT и использует PostgreSQL 16+, Redis и RabbitMQ. Доступ к БД реализован через SQLAlchemy 2 Core: пул соединений, параметризованные запросы и транзакции `Engine.begin()`. Psycopg используется только как драйвер SQLAlchemy. Схема создаётся SQL-миграциями, а не при запуске приложения.
+Сервис управляет ключами JWT и использует PostgreSQL 16+, Redis и RabbitMQ. Доступ к БД реализован через асинхронный SQLAlchemy: `AsyncEngine`, отдельный `AsyncSession` на запрос/итерацию worker и драйвер asyncpg. Границы транзакций задаются use-case через `UnitOfWork`; commit/rollback выполняет `AsyncSession.begin()`. Схема создаётся SQL-миграциями, а не при запуске приложения.
 
 ## Конфигурация и запуск
 
@@ -8,7 +8,7 @@
 
 | Переменная | Назначение |
 |---|---|
-| DATABASE_URL | PostgreSQL URL; допускаются postgresql:// и postgresql+psycopg:// |
+| DATABASE_URL | PostgreSQL URL; допускаются postgresql://, postgresql+asyncpg://; прежний postgresql+psycopg:// также преобразуется к asyncpg |
 | JWT_ISSUER | Издатель JWT |
 | JWT_AUDIENCE | Целевой API административного токена |
 | KEY_ENCRYPTION_KEY | Fernet-ключ шифрования приватных ключей |
@@ -41,10 +41,25 @@ POST /admin/keys/rotate требует RS256 JWT с typ=at+jwt, правильн
 
 ## Проверки
 
-На пустой тестовой PostgreSQL применить миграции 001 и 002, затем:
+Установить `requirements-test.txt`. Передать URL выделенного тестового PostgreSQL 16+ с правами CREATEDB/CREATEROLE (например, временного контейнера). Каждый integration-тест создаёт новую БД, применяет SQL-миграции и удаляет только свою БД после завершения. База из URL не очищается:
 
 ```sh
 TEST_DATABASE_URL=postgresql://... python -m unittest discover -s tests -v
 ```
 
-Тест проверяет конкурентную инициализацию, шифрование, ротацию, grace period, архивирование и outbox. Не запускать на рабочей БД. Для создания администратора см. db/README.md. Старые public.identity_keys и public.identity_key_outbox автоматически не переносятся: необходим отдельный перенос с сохранением kid.
+Без `TEST_DATABASE_URL` запускаются только unit-тесты; integration-тесты явно пропускаются. Полный набор проверяет шифрование, конкурентную инициализацию/ротацию, grace period, архивирование, rollback ключа/outbox/аудита, ограничения схемы, права runtime, bootstrap, повтор доставки outbox и HTTP-авторизацию через dependency override. Redis/RabbitMQ в этих тестах заменены адаптерами; живые брокер и кеш не проверяются. Не запускать на рабочей БД. Для создания администратора см. db/README.md. Старые public.identity_keys и public.identity_key_outbox автоматически не переносятся: необходим отдельный перенос с сохранением kid.
+
+## Архитектура SQLAlchemy
+
+Рефакторинг следует [SQLALCHEMY_CORE.md](https://github.com/Scope-The-Future/cloud-platform/blob/365e87d0887c6a8ea29fb9206eb2ee6b26e4a6b3/docs/SQLALCHEMY_CORE.md), найденному в ветке `66-create-gateway-ws`. Несмотря на название документа, он требует async API и ORM-модели.
+
+- `app/db`: фабрика engine/сессий и 19 декларативных моделей существующей схемы `identity`.
+- `app/infrastructure`: запросы к сущностям, UnitOfWork и адаптеры Redis/RabbitMQ. Репозитории возвращают значения/DTO, ORM-объекты не передаются между сессиями.
+- `app/core`: ротация, проверка JWT/административной сессии, bootstrap и синхронизация. SQL-запросов и прямой работы с сессиями здесь нет.
+- `app/api`: HTTP-маршруты, Pydantic response-схемы и зависимости. У существующих маршрутов нет request body, новый обязательный body не добавляется.
+
+Engine создаётся один раз в lifespan, закрывается также при ошибке старта. Worker использует собственную сессию на итерацию. Генерация RSA и блокирующий клиент pika выполняются в отдельных потоках без передачи DB-сессий. Redis использует async API.
+
+Raw SQL остаётся только для PostgreSQL advisory lock и отдельной bootstrap-миграции каталога. Миграции 001/002 и схема не изменены; metadata.create_all при старте не вызывается. Существующая БД не требует переноса данных.
+
+Нарушение DB constraint возвращает безопасный 409, недоступность БД — 503 без SQL/параметров в ответе. Ошибки авторизации сохраняют 401/403. Внешние вызовы worker остаются под общей транзакционной блокировкой ротации для сохранения порядка JWKS и доставки outbox; возможны повторные события с тем же id.
