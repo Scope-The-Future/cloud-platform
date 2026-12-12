@@ -92,12 +92,13 @@ class PointRepository:
     async def set_presence(
         self,
         point_id: UUID,
+        gateway_id: str,
         *,
         online: bool,
         seen_at: datetime | None,
     ) -> bool:
         point = await self.get(point_id, for_update=True)
-        if point is None:
+        if point is None or point.gateway_id != gateway_id:
             return False
         point.is_online = online
         if seen_at is not None:

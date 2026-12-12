@@ -22,6 +22,7 @@ from app.core.security import (
     create_point_token,
     create_push_token,
     hash_point_token,
+    ip_is_allowed,
     source_is_allowed,
     token_matches,
 )
@@ -57,6 +58,12 @@ class FleetSyncService:
     async def provision_point(
         self, request: PointProvisionRequest
     ) -> PointProvisionResponse:
+        if not ip_is_allowed(request.vpn_ip, self._settings):
+            raise ApiError(
+                400,
+                "point_ip_not_allowed",
+                "vpn_ip must belong to an allowed point network",
+            )
         point_token = create_point_token()
         point = Point(
             point_id=request.point_id,
@@ -289,11 +296,19 @@ class FleetSyncService:
             return
         online = event_name != "point_offline"
         async with self._sessions() as session, session.begin():
-            await PointRepository(session).set_presence(
+            updated = await PointRepository(session).set_presence(
                 parsed_point_id,
+                gateway_id,
                 online=online,
                 seen_at=now if online else None,
             )
+        if not updated:
+            log.warning(
+                "Ignoring presence event for point=%s from unassigned gateway=%s",
+                parsed_point_id,
+                gateway_id,
+            )
+            return
         if online:
             self._delivery_wakeup.set()
 
@@ -449,6 +464,8 @@ class FleetSyncService:
             )
             response.raise_for_status()
             response_body = response.json()
+            if not isinstance(response_body, dict):
+                raise ValueError("point response must be an object")
             result_rows = response_body.get("results")
             if not isinstance(result_rows, list):
                 raise ValueError("point response must contain a results array")

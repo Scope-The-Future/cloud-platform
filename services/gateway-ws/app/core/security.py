@@ -31,6 +31,15 @@ def source_is_allowed(
     source: IPv4Address | IPv6Address | None,
     settings: Settings,
 ) -> bool:
+    return ip_is_allowed(source, settings)
+
+
+def ip_is_allowed(
+    address: IPv4Address | IPv6Address | None,
+    settings: Settings,
+) -> bool:
     if settings.dev_mode and not settings.allowed_point_nets:
         return True
-    return source is not None and any(source in network for network in settings.allowed_point_nets)
+    return address is not None and any(
+        address in network for network in settings.allowed_point_nets
+    )

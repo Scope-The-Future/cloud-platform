@@ -36,6 +36,7 @@
   - точка → облако: `Authorization: Bearer <point_token>`; в БД только хэш (`points.point_token_hash`); тот же токен точка передаёт в `Hello` при подключении к шлюзу;
   - облако → точка: `Authorization: Bearer <push_token>`; Fleet Sync его не хранит, а вычисляет как `HMAC-SHA256(PUSH_SECRET, point_id)` (предложение); точка хранит токен и сверяет.
   - В текущем `gateway-ws` токены выдаёт защищённый `POST /internal/points` с `X-Internal-Token`; этот endpoint — bootstrap API шлюза и не заменяет `/activate` из `fleet_sync_api.md`. Интеграция выдачи токенов в `/activate` пока не реализована.
+  - При bootstrap `vpn_ip` должен входить в одну из сетей `ALLOWED_POINT_NETS`; иначе точка не регистрируется (`400 point_ip_not_allowed`). Исключение: `DEV_MODE=1` и пустой список сетей.
 - Формат ошибки — как в `fleet_sync_api.md`: `{"error_code": "", "message": ""}`.
 
 Общие ошибки эндпоинтов Fleet Sync, которые вызывает точка (п. 4.1):
@@ -344,7 +345,7 @@ CREATE INDEX point_updates_due ON point_updates (next_attempt_at, point_id, prio
 
 ## 11. Проверка на виртуалке
 
-1. Создать запись точки через `POST /internal/points` с `X-Internal-Token`; получить `point_token` и `push_token`. Это временный bootstrap-путь, пока выдача токенов не интегрирована в `/activate`.
+1. Создать запись точки через `POST /internal/points` с `X-Internal-Token` и адресом внутри `ALLOWED_POINT_NETS`; получить `point_token` и `push_token`. Адрес вне разрешённых сетей отклоняется. Это временный bootstrap-путь, пока выдача токенов не интегрирована в `/activate`.
 2. `POST /outbox` с одним событием → 200 `accepted`; сообщение в `platform.events`.
 3. Тот же запрос ещё раз → `duplicate`, в брокере второго сообщения нет.
 4. Остановить RabbitMQ → `POST /outbox` → 503; запустить → повтор → `accepted`, в брокере одно сообщение.
