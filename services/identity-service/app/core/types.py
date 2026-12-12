@@ -11,6 +11,8 @@ BOOTSTRAP_LOCK = 8182049
 class PendingEvent:
     id: UUID
     payload: dict[str, Any]
+    attempts: int = 0
+    lease_token: UUID | None = None
 
 
 @dataclass(frozen=True)

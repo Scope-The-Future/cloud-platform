@@ -12,8 +12,20 @@ class RedisJwksCache:
     def __init__(self, url: str) -> None:
         self._client = Redis.from_url(url, socket_timeout=5, socket_connect_timeout=5)
 
-    async def set_current(self, snapshot: dict[str, Any]) -> None:
-        await self._client.set('jwks:current', json.dumps(snapshot), ex=60)
+    async def set_current(self, issuer: str, revision: str, snapshot: dict[str, Any]) -> None:
+        # Fixed-width revisions compare exactly without Lua floating-point rounding.
+        # The hash tag keeps both keys in the same Redis Cluster slot.
+        script = """
+        local previous = redis.call('GET', KEYS[2])
+        if not previous or ARGV[1] > previous then
+            redis.call('SET', KEYS[1], ARGV[2], 'EX', 60)
+            redis.call('SET', KEYS[2], ARGV[1], 'EX', 60)
+            return 1
+        end
+        return 0
+        """
+        await self._client.eval(script, 2, f'jwks:{{{issuer}}}',
+                                f'jwks-version:{{{issuer}}}', revision, json.dumps(snapshot))
 
     async def close(self) -> None:
         await self._client.aclose()

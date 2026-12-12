@@ -1,14 +1,30 @@
 # Передача identity DB в infra
 
-Целевая версия: PostgreSQL 16+. Миграции 001 и 002 применяются один раз по порядку к отдельной БД, создают схему identity. Внешних расширений нет. Кодировка UTF-8, серверное время UTC. UUID ресторанов приходят из сервиса справочников; identity.restaurants — локальная проекция, не новый источник истины.
+PostgreSQL 16+, UTF-8, UTC. Миграции выполняются Alembic отдельным deployment job:
+0001_identity → 0002_roles → 0003_outbox_delivery. Старые SQL-маркеры 001/002 принимаются
+без повторного seed и потери данных. Выполнять из services/identity-service:
 
 ```sh
-psql "$IDENTITY_MIGRATION_URL" -X -v ON_ERROR_STOP=1 -f migrations/001_identity.sql
-psql "$IDENTITY_MIGRATION_URL" -X -v ON_ERROR_STOP=1 -f migrations/002_roles.sql
-psql "$IDENTITY_MIGRATION_URL" -X -v ON_ERROR_STOP=1 -f smoke.sql
+python -m pip install -r db/bootstrap-requirements.txt
+# DATABASE_URL или DATABASE_URL_FILE владельца выдаёт secrets manager.
+alembic upgrade head
+alembic current
+python db/grant_runtime.py
+python db/bootstrap.py
 ```
 
-Запускать из этой папки. Не запускать два мигратора одновременно. При ошибке остановиться, проверить identity.schema_migrations; не повторять уже применённые версии. Откат удаления схемы не предоставлен, поскольку он уничтожает учётные данные и аудит.
+Роль identity_app предварительно создаётся infra. Bootstrap получает отдельные
+IDENTITY_ADMIN_LOGIN и IDENTITY_ADMIN_PASSWORD / IDENTITY_ADMIN_PASSWORD_FILE.
+Миграции сериализуются advisory lock и выполняются транзакционно. Источник версии —
+public.alembic_version; identity.schema_migrations сохраняется как маркер старых 001/002.
+Повторный upgrade head безопасен. Прямой запуск старых SQL-файлов больше не является
+процедурой развёртывания. Runtime и bootstrap не создают схему и не применяют каталог.
+
+Для следующего изменения: изменить модели, создать
+`alembic revision --autogenerate -m "description"`, проверить сгенерированную ревизию
+и выполнить `alembic upgrade head` отдельным job. Downgrade 0003 поддерживается;
+откат 0001/0002 запрещён, чтобы не удалять учётные данные, каталог и аудит.
+Перед откатом 0003 остановить worker новой версии, которым нужны lease-поля.
 
 ## Доступы infra
 
@@ -41,31 +57,23 @@ Refresh: в одной транзакции SELECT сессии FOR UPDATE, пр
 
 Аудит: логировать входы/отказы, logout, refresh reuse, назначения, блокировки, MFA и ротацию. metadata не содержит паролей, токенов, TOTP и приватных ключей. Триггер защищает от изменения обычным runtime; владелец/суперпользователь технически может его обойти. Внешняя выгрузка аудита и срок хранения согласуются infra. Очистка выполняется отдельной обслуживающей ролью по утверждённому регламенту.
 
-Outbox worker выбирает строки FOR UPDATE SKIP LOCKED, публикует с publisher confirms, затем отмечает published_at. Доставка at least once: потребитель устраняет дубли по id. TTL и удаления задаются отдельной задачей, без каскадного удаления истории.
+Outbox worker: claim one due event with FOR UPDATE SKIP LOCKED, commit a 60-second lease and increment attempts. Publish outside the DB transaction; acknowledge in a new transaction guarded by lease_token. Failures reschedule available_at with exponential backoff; attempt 10 moves the event to dead_lettered_at and emits an ERROR log. Expired leases recover worker crashes. Delivery is at least once; consumers deduplicate by id. Other events continue after a poison event.
 
-## Совместимость и проверка
-
-Сервис работает через асинхронный SQLAlchemy и ORM-репозитории с identity.signing_keys и identity.outbox. Старые public.identity_keys/public.identity_key_outbox автоматически не переносятся. Если они содержат данные, требуется отдельная миграция с сохранением kid.
-
-На изолированном PostgreSQL 16 в Docker проверены миграции, bootstrap и его повторный запуск, smoke.sql и тест жизненного цикла ключей. Новый набор тестов дополнительно покрывает HTTP-авторизацию через изолированные зависимости и сценарии ошибок адаптеров outbox. Проверки живых RabbitMQ/Redis не входят в этот набор.
-
-Локальные базы ресторанов и автономный issuer требуют отдельного контракта синхронизации.
 
 ## Начальное заполнение и администратор
 
-После миграции 001 запустить bootstrap.py под владельцем/мигратором. Он применит 002, если она ещё не применена, и создаст администратора. Если 002 уже применена, каталог не перезаписывается. Используется тот же каталог ролей и прав; кухонные сотрудники не получают аккаунтов. Роли будущих модулей существуют без назначенных пользователей.
+После `alembic upgrade head` запустить `python db/bootstrap.py` под migration identity.
+Скрипт требует готовый каталог 002, создаёт администратора и никогда не читает SQL-файлы.
+Пароль — минимум 16 символов, хранится как Argon2id. Стандартного пароля нет. Передавать
+через secrets manager, не вводить в команды shell history. Скрипт не печатает секреты.
+Администратор получает office_staff / technical / sysadmin с областью network.
 
-```sh
-python -m pip install -r bootstrap-requirements.txt
-# Передать через менеджер секретов или локальное окружение:
-# DATABASE_URL, IDENTITY_ADMIN_LOGIN, IDENTITY_ADMIN_PASSWORD
-python bootstrap.py
-```
+Повторный запуск сохраняет пароль и назначения. Совпадение логина с обычным или
+заблокированным пользователем вызывает ошибку; автоматического повышения прав нет.
+Пользователь, назначение и аудит записываются атомарно под bootstrap advisory lock.
+Каталог применяется ранее отдельным migration-job и при повторах не перезаписывается.
 
-Пароль — минимум 16 символов, хранится только как Argon2id. Стандартного пароля нет. Не вводить секреты прямо в команду, попадающую в shell history. Скрипт не печатает секреты. Админ получает office_staff / technical / sysadmin с областью network. Пользователи-гости, рестораны и фиктивные бизнес-данные не создаются.
-
-Повторный запуск сохраняет существующий пароль и назначения. Совпадение логина с обычным/заблокированным пользователем вызывает ошибку: автоматического повышения прав и разблокировки нет. Выполнение сериализовано advisory lock; каталог, пользователь, назначение и аудит записываются атомарно. Не запускать параллельно с отдельным мигратором 002.
-
-MFA для sysadmin обязательно. Скрипт не создаёт заранее известный TOTP-секрет и не обходит MFA. Приложение должно предоставить ограниченный процесс регистрации MFA после проверки пароля; до его завершения привилегированные токены выдавать нельзя. Такой процесс пока не реализован в прототипе сервиса.
-
-Если ранее применённый каталог вручную изменён, bootstrap его не восстанавливает: обновления прав оформляются отдельной миграцией.
+MFA для sysadmin обязательно. Bootstrap не создаёт известный TOTP и не обходит MFA.
+Приложение должно предоставить регистрацию MFA после проверки пароля; до её завершения
+привилегированные токены выдавать нельзя. Этот процесс пока не реализован.
+Изменения каталога прав оформлять отдельными ревизиями Alembic.

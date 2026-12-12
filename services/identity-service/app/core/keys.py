@@ -60,5 +60,4 @@ class KeyService:
 
     async def jwks(self) -> dict[str, Any]:
         async with self._uow.transaction():
-            await self._uow.keys.archive_expired()
             return {'keys': await self._uow.keys.active_public_keys(self._settings.issuer)}

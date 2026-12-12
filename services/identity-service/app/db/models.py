@@ -292,3 +292,5 @@ class OutboxEvent(Base):
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     attempts: Mapped[int] = mapped_column(Integer, server_default=text('0'))
     last_error: Mapped[str | None] = mapped_column(Text)
+    lease_token: Mapped[UUID | None] = mapped_column()
+    dead_lettered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

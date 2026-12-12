@@ -1,7 +1,20 @@
 """Configuration supplied by infrastructure; no environment files are loaded."""
 
 import os
+from pathlib import Path
 from dataclasses import dataclass, field
+
+
+def read_secret(name: str) -> str:
+    """Accept a secret-manager environment value or a mounted secret file."""
+    value, filename = os.getenv(name), os.getenv(f'{name}_FILE')
+    if value and filename:
+        raise ValueError(f'Set only {name} or {name}_FILE')
+    if filename:
+        value = Path(filename).read_text().rstrip('\r\n')
+    if not value:
+        raise ValueError(f'{name} or {name}_FILE is required')
+    return value
 
 
 @dataclass(frozen=True)
@@ -25,7 +38,7 @@ class Settings:
             'DATABASE_URL', 'JWT_ISSUER', 'JWT_AUDIENCE', 'KEY_ENCRYPTION_ID',
             'KEY_ENCRYPTION_KEY', 'REDIS_URL', 'RABBITMQ_URL',
         )
-        values = {name: os.environ[name] for name in names}
+        values = {name: read_secret(name) for name in names}
         for name, value in values.items():
             if not value:
                 raise ValueError(f'{name} is required')

@@ -1,10 +1,10 @@
-from datetime import datetime
-from pathlib import Path
+from datetime import datetime, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import exists, func, insert, or_, select, text, update
+from sqlalchemy import Sequence, Text, cast, exists, func, insert, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.types import BOOTSTRAP_LOCK, KEY_ROTATED, KEY_ROTATION_LOCK, BootstrapUser, PendingEvent
 from app.db.models import (
@@ -51,6 +51,13 @@ class SigningKeyRepository:
             SigningKey.archived_at.is_(None),
         ).values(archived_at=func.now()))
 
+    async def next_cache_revision(self) -> str:
+        # Serialize only snapshot readers until commit, never broker/cache I/O.
+        # This lock is distinct from rotation: revision order matches read order.
+        await self._session.execute(text('SELECT pg_advisory_xact_lock(:lock)'), {'lock': 8182051})
+        revision = await self._session.scalar(select(Sequence('jwks_cache_revision', schema='identity').next_value()))
+        return str(revision).zfill(20)
+
     async def active_public_keys(self, issuer: str) -> list[dict[str, Any]]:
         result = await self._session.scalars(select(SigningKey.public_jwk).where(
             SigningKey.issuer == issuer, SigningKey.revoked_at.is_(None),
@@ -69,16 +76,51 @@ class OutboxRepository:
             id=event_id, event_type=KEY_ROTATED, aggregate_id=str(kid), payload=payload,
         ))
 
-    async def pending_rotations_for_update(self) -> list[PendingEvent]:
-        result = await self._session.execute(select(OutboxEvent.id, OutboxEvent.payload).where(
-            OutboxEvent.published_at.is_(None), OutboxEvent.event_type == KEY_ROTATED,
-        ).order_by(OutboxEvent.created_at).limit(100).with_for_update(skip_locked=True))
-        return [PendingEvent(row.id, row.payload) for row in result]
+    def _issuer_filter(self, issuer: str) -> ColumnElement[bool]:
+        return exists(select(SigningKey.kid).where(
+            cast(SigningKey.kid, Text) == OutboxEvent.aggregate_id, SigningKey.issuer == issuer,
+        ))
 
-    async def mark_published(self, events: list[PendingEvent]) -> None:
+    async def claim_rotation(self, issuer: str, lease_seconds: int = 60) -> PendingEvent | None:
+        event = (await self._session.scalars(select(OutboxEvent).where(
+            OutboxEvent.published_at.is_(None), OutboxEvent.dead_lettered_at.is_(None),
+            OutboxEvent.event_type == KEY_ROTATED, OutboxEvent.available_at <= func.now(),
+            OutboxEvent.attempts < 10, self._issuer_filter(issuer),
+        ).order_by(OutboxEvent.created_at).limit(1).with_for_update(skip_locked=True))).one_or_none()
+        if event is None:
+            return None
+        event.attempts += 1
+        event.lease_token = uuid4()
+        event.available_at = await self._session.scalar(select(func.now())) + timedelta(seconds=lease_seconds)
+        await self._session.flush()
+        return PendingEvent(event.id, event.payload, event.attempts, event.lease_token)
+
+    async def mark_published(self, event: PendingEvent) -> None:
         await self._session.execute(update(OutboxEvent).where(
-            OutboxEvent.id.in_([event.id for event in events]),
-        ).values(published_at=func.now()))
+            OutboxEvent.id == event.id, OutboxEvent.lease_token == event.lease_token,
+            OutboxEvent.published_at.is_(None),
+        ).values(published_at=func.now(), lease_token=None, last_error=None))
+
+    async def mark_failed(self, event: PendingEvent, error_type: str) -> None:
+        now = await self._session.scalar(select(func.now()))
+        await self._session.execute(update(OutboxEvent).where(
+            OutboxEvent.id == event.id, OutboxEvent.lease_token == event.lease_token,
+            OutboxEvent.published_at.is_(None),
+        ).values(
+            lease_token=None, last_error=error_type[:128],
+            available_at=now + timedelta(seconds=min(3600, 2 ** event.attempts)),
+            dead_lettered_at=now if event.attempts >= 10 else None,
+        ))
+
+    async def quarantine_exhausted(self, issuer: str) -> list[UUID]:
+        # Also recover a worker crash during the final leased attempt.
+        result = await self._session.scalars(update(OutboxEvent).where(
+            OutboxEvent.published_at.is_(None), OutboxEvent.dead_lettered_at.is_(None),
+            OutboxEvent.available_at <= func.now(), OutboxEvent.attempts >= 10,
+            OutboxEvent.event_type == KEY_ROTATED, self._issuer_filter(issuer),
+        ).values(dead_lettered_at=func.now(), lease_token=None,
+                 last_error='Delivery attempts exhausted').returning(OutboxEvent.id))
+        return list(result)
 
 
 class AuditRepository:
@@ -111,7 +153,7 @@ class AccessRepository:
             UserAssignment.scope_type == 'network', RolePermission.permission_code == 'keys:rotate',
             ~exists(select(RevokedAccessToken.jti).where(RevokedAccessToken.jti == jti)),
         )
-        return (await self._session.execute(query)).scalar_one_or_none() is not None
+        return bool(await self._session.scalar(select(query.exists())))
 
 
 class BootstrapRepository:
@@ -123,16 +165,6 @@ class BootstrapRepository:
 
     async def has_migration(self, version: int) -> bool:
         return await self._session.scalar(select(exists().where(SchemaMigration.version == version)))
-
-    async def seed_roles(self) -> None:
-        """Execute only the shipped DML-only seed, inside the bootstrap transaction."""
-        seed = (Path(__file__).resolve().parents[2] / 'db/migrations/002_roles.sql').read_text()
-        seed = seed.removeprefix('BEGIN;').rstrip().removesuffix('COMMIT;')
-        # 002 contains no procedural bodies or semicolons within string literals.
-        # This is deliberately not a general-purpose SQL migration runner.
-        for statement in seed.split(';'):
-            if statement.strip():
-                await self._session.execute(text(statement))
 
     async def sysadmin_role_id(self) -> UUID | None:
         return (await self._session.execute(select(Role.id).where(
