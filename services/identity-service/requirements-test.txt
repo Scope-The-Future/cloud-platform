@@ -1,0 +1,5 @@
+-r requirements.txt
+-r db/bootstrap-requirements.txt
+httpx>=0.27,<1
+# Used only to apply the SQL migrations in isolated integration-test databases.
+psycopg[binary]>=3.2,<4

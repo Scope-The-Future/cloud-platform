@@ -1,0 +1,124 @@
+# Identity deployment contract. Secret files are rendered by the deployment's
+# secrets manager; .env contains only non-secret settings and paths to those files.
+services:
+  identity-db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: identity
+      POSTGRES_USER: identity_owner
+      POSTGRES_PASSWORD_FILE: /run/secrets/identity_owner_password
+    secrets:
+      - identity_owner_password
+      - identity_runtime_password
+    volumes:
+      - identity_db:/var/lib/postgresql/data
+      - ./identity-initdb.sh:/docker-entrypoint-initdb.d/identity-initdb.sh:ro
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U identity_owner -d identity']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  identity-redis:
+    image: redis:7-alpine
+    command: [sh, -ec, 'exec redis-server --requirepass "$$(cat /run/secrets/identity_redis_password)"']
+    secrets: [identity_redis_password]
+    healthcheck:
+      test: [CMD-SHELL, 'REDISCLI_AUTH="$$(cat /run/secrets/identity_redis_password)" redis-cli ping | grep -q PONG']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  identity-rabbitmq:
+    image: rabbitmq:4-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: identity
+    entrypoint: [sh, -ec, 'export RABBITMQ_DEFAULT_PASS="$$(cat /run/secrets/identity_rabbitmq_password)"; exec docker-entrypoint.sh rabbitmq-server']
+    secrets: [identity_rabbitmq_password]
+    volumes: [identity_rabbitmq:/var/lib/rabbitmq]
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, ping]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  identity-migrate:
+    build:
+      context: ../../services/identity-service
+      target: setup
+    environment:
+      DATABASE_URL_FILE: /run/secrets/identity_migration_url
+    secrets: [identity_migration_url]
+    command: [sh, -ec, 'alembic upgrade head && python db/grant_runtime.py']
+    depends_on:
+      identity-db:
+        condition: service_healthy
+    restart: 'no'
+
+  identity-bootstrap:
+    build:
+      context: ../../services/identity-service
+      target: setup
+    environment:
+      DATABASE_URL_FILE: /run/secrets/identity_migration_url
+      IDENTITY_ADMIN_LOGIN: ${IDENTITY_ADMIN_LOGIN:?Set IDENTITY_ADMIN_LOGIN}
+      IDENTITY_ADMIN_PASSWORD_FILE: /run/secrets/identity_admin_password
+    secrets: [identity_migration_url, identity_admin_password]
+    command: [python, db/bootstrap.py]
+    depends_on:
+      identity-migrate:
+        condition: service_completed_successfully
+    restart: 'no'
+
+  identity-service:
+    build:
+      context: ../../services/identity-service
+      target: runtime
+    environment:
+      DATABASE_URL_FILE: /run/secrets/identity_database_url
+      JWT_ISSUER: ${JWT_ISSUER:?Set JWT_ISSUER}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:?Set JWT_AUDIENCE}
+      KEY_ENCRYPTION_ID: ${KEY_ENCRYPTION_ID:?Set KEY_ENCRYPTION_ID}
+      KEY_ENCRYPTION_KEY_FILE: /run/secrets/identity_encryption_key
+      KEY_GRACE_DAYS: ${KEY_GRACE_DAYS:-7}
+      REDIS_URL_FILE: /run/secrets/identity_redis_url
+      RABBITMQ_URL_FILE: /run/secrets/identity_rabbitmq_url
+    secrets: [identity_database_url, identity_encryption_key, identity_redis_url, identity_rabbitmq_url]
+    depends_on:
+      identity-bootstrap:
+        condition: service_completed_successfully
+      identity-redis:
+        condition: service_healthy
+      identity-rabbitmq:
+        condition: service_healthy
+    ports: ['127.0.0.1:${IDENTITY_HTTP_PORT:-8001}:8000']
+    restart: unless-stopped
+
+secrets:
+  identity_owner_password:
+    file: ${IDENTITY_SECRETS_DIR:?Set secrets-manager output directory}/postgres-owner-password
+  identity_runtime_password:
+    file: ${IDENTITY_SECRETS_DIR}/postgres-runtime-password
+  identity_migration_url:
+    file: ${IDENTITY_SECRETS_DIR}/migration-database-url
+  identity_database_url:
+    file: ${IDENTITY_SECRETS_DIR}/runtime-database-url
+  identity_admin_password:
+    file: ${IDENTITY_SECRETS_DIR}/admin-password
+  identity_encryption_key:
+    file: ${IDENTITY_SECRETS_DIR}/key-encryption-key
+  identity_redis_password:
+    file: ${IDENTITY_SECRETS_DIR}/redis-password
+  identity_redis_url:
+    file: ${IDENTITY_SECRETS_DIR}/redis-url
+  identity_rabbitmq_password:
+    file: ${IDENTITY_SECRETS_DIR}/rabbitmq-password
+  identity_rabbitmq_url:
+    file: ${IDENTITY_SECRETS_DIR}/rabbitmq-url
+
+volumes:
+  identity_db:
+  identity_rabbitmq:
