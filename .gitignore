@@ -218,3 +218,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# gateway-ws: protobuf-модули генерируются scripts/gen_proto.sh
+services/gateway-ws/app/gateway_*_pb2.py
