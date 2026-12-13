@@ -131,6 +131,7 @@ message PlaceOnlineOrder {
   string guest_id = 2;
   string idempotency_key = 3;
   google.protobuf.Struct order = 4;
+  string point_id = 5;
 }
 
 message GetOrderStatus {

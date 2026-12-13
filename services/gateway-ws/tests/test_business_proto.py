@@ -6,6 +6,7 @@ def test_business_request_and_response_round_trip() -> None:
     frame.place_online_order.request_id = "r1"
     frame.place_online_order.guest_id = "guest-1"
     frame.place_online_order.idempotency_key = "order-1"
+    frame.place_online_order.point_id = "point-1"
     frame.place_online_order.order.fields["point_id"].string_value = "point-1"
 
     parsed = ws.Frame.FromString(frame.SerializeToString())
