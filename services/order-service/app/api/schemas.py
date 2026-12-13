@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 
 class OrderItemRequest(BaseModel):
@@ -24,6 +24,35 @@ class OrderItemRequest(BaseModel):
 class CreateOrderRequest(BaseModel):
     point_id: str = Field(min_length=1, max_length=128)
     items: list[OrderItemRequest] = Field(min_length=1, max_length=100)
+
+
+class RestaurantCreateOrderItemRequest(BaseModel):
+    """DTO used by the local Restaurant.Contracts order API."""
+
+    menu_item_id: str = Field(
+        min_length=1,
+        max_length=128,
+        validation_alias=AliasChoices("menuItemId", "menu_item_id"),
+    )
+    qty: int = Field(gt=0, le=1000)
+    course: int | None = None
+    seat: int | None = None
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class RestaurantCreateOrderRequest(BaseModel):
+    """Adapter input for the DTO sent by the point application."""
+
+    point_id: str = Field(min_length=1, max_length=128)
+    operation_id: str = Field(
+        validation_alias=AliasChoices("operationId", "operation_id")
+    )
+    table_number: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("tableNumber", "table_number"),
+    )
+    covers: int | None = None
+    items: list[RestaurantCreateOrderItemRequest] = Field(min_length=1, max_length=100)
 
 
 class PaymentEventRequest(BaseModel):
