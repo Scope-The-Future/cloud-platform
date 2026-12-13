@@ -1,6 +1,5 @@
-"""WS-шлюз gateway-ws. Формат сообщений — Protobuf (proto/gateway_ws.proto, proto/gateway_mq.proto).
+"""WS-шлюз gateway-ws. Point-to-cloud sync uses binary Protobuf WebSocket frames.
 
-Шлюз — сигнальный канал: данные идут по REST, здесь только «разбудить».
 Состояние — реестр point_id -> соединение (MVP: одна реплика, uvicorn --workers 1).
 Недоставленное хранит Fleet Sync, не шлюз.
 """
@@ -14,9 +13,11 @@ import logging
 import os
 import socket
 import time
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from uuid import UUID
+from ipaddress import ip_address
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import text
@@ -24,17 +25,19 @@ from sqlalchemy.exc import SQLAlchemyError
 from fastapi import (Depends, FastAPI, Header, HTTPException, WebSocket,
                      WebSocketDisconnect)
 from fastapi.responses import JSONResponse
-from google.protobuf.json_format import MessageToDict
+from google.protobuf.json_format import MessageToDict, ParseDict
 from google.protobuf.message import DecodeError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from . import gateway_mq_pb2 as mq_pb
 from . import gateway_ws_pb2 as ws_pb
+from .api.schemas import OutboxEventRequest, OutboxRequest
 from .api.routes import router as fleet_router
-from .core.errors import ApiError
+from .core.errors import ApiError, PermanentDeliveryError
 from .core.service import FleetSyncService
 from .core.settings import Settings
 from .db.database import dispose_database, engine, session_factory
+from .db.models import PointUpdate
 from .infrastructure.rabbitmq import RabbitMQ
 from .infrastructure.repositories import PointRepository
 from .mq import Mq
@@ -54,7 +57,9 @@ ALLOWED_NETS = [ipaddress.ip_network(n.strip())
                 for n in os.getenv("ALLOWED_NETS", "").split(",") if n.strip()]
 # ALLOWED_NETS — подсеть VPN, напр. "10.8.0.0/24". Пусто = проверка выключена.
 GATEWAY_ID = os.getenv("GATEWAY_ID", socket.gethostname())
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
+MASTERDATA_ACK_TIMEOUT_SEC = 10.0
+MAX_WS_FRAME_BYTES = 65536
 
 CLOSE_REPLACED = 4000
 CLOSE_HEARTBEAT = 4001
@@ -135,12 +140,19 @@ def outbox_ready_event(point_id: str, count: int) -> "mq_pb.GatewayEvent":
 class Conn:
     ws: WebSocket
     point_id: str
+    token: str
     last_seen: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # один send за раз
+    pending_masterdata_acks: dict[
+        str, asyncio.Future[ws_pb.MasterdataBatchAck]
+    ] = field(default_factory=dict)
 
     async def send(self, frame: "ws_pb.Frame") -> None:
+        payload = frame.SerializeToString()
+        if len(payload) > MAX_WS_FRAME_BYTES:
+            raise ValueError("Protobuf WebSocket frame exceeds 64 KiB")
         async with self.lock:
-            await asyncio.wait_for(self.ws.send_bytes(frame.SerializeToString()), SEND_TIMEOUT_SEC)
+            await asyncio.wait_for(self.ws.send_bytes(payload), SEND_TIMEOUT_SEC)
 
     async def close(self, code: int, reason: str = "") -> None:
         with contextlib.suppress(Exception):
@@ -148,6 +160,180 @@ class Conn:
 
 
 connections: dict[str, Conn] = {}
+
+
+async def send_masterdata_batch(
+    point_id: UUID,
+    updates: list[PointUpdate],
+) -> dict[int, tuple[str, str | None]]:
+    conn = connections.get(str(point_id))
+    if conn is None:
+        raise ConnectionError(f"point {point_id} is offline")
+
+    batches: list[list[PointUpdate]] = []
+    current: list[PointUpdate] = []
+    for update in updates:
+        candidate = current + [update]
+        if len(_masterdata_frame(candidate).SerializeToString()) > MAX_WS_FRAME_BYTES:
+            if not current:
+                raise PermanentDeliveryError(
+                    f"masterdata update {update.update_id} exceeds the 64 KiB frame limit"
+                )
+            batches.append(current)
+            current = [update]
+            if len(_masterdata_frame(current).SerializeToString()) > MAX_WS_FRAME_BYTES:
+                raise PermanentDeliveryError(
+                    f"masterdata update {update.update_id} exceeds the 64 KiB frame limit"
+                )
+        else:
+            current = candidate
+    if current:
+        batches.append(current)
+
+    all_results: dict[int, tuple[str, str | None]] = {}
+    for batch_updates in batches:
+        all_results.update(await _send_masterdata_subbatch(conn, batch_updates))
+    return all_results
+
+
+def _masterdata_frame(updates: list[PointUpdate]) -> ws_pb.Frame:
+    frame = ws_pb.Frame()
+    batch = frame.masterdata_batch
+    batch.batch_id = str(uuid4())
+    for update in updates:
+        item = batch.updates.add()
+        item.update_id = update.update_id
+        item.kind = update.kind
+        item.priority = update.priority
+        item.created_at_unix_ms = int(update.created_at.timestamp() * 1000)
+        if update.version is not None:
+            item.version = update.version
+        ParseDict(update.payload, item.payload)
+    return frame
+
+
+async def _send_masterdata_subbatch(
+    conn: Conn,
+    updates: list[PointUpdate],
+) -> dict[int, tuple[str, str | None]]:
+    frame = _masterdata_frame(updates)
+    batch_id = frame.masterdata_batch.batch_id
+    future: asyncio.Future[ws_pb.MasterdataBatchAck] = (
+        asyncio.get_running_loop().create_future()
+    )
+    conn.pending_masterdata_acks[batch_id] = future
+    try:
+        await conn.send(frame)
+        ack = await asyncio.wait_for(future, timeout=MASTERDATA_ACK_TIMEOUT_SEC)
+        if ack.batch_id != batch_id:
+            raise ValueError("point acknowledged a different masterdata batch")
+
+        status_names = {
+            ws_pb.MASTERDATA_UPDATE_STATUS_APPLIED: "applied",
+            ws_pb.MASTERDATA_UPDATE_STATUS_DUPLICATE: "duplicate",
+            ws_pb.MASTERDATA_UPDATE_STATUS_REJECTED: "rejected",
+            ws_pb.MASTERDATA_UPDATE_STATUS_SKIPPED: "skipped",
+        }
+        results: dict[int, tuple[str, str | None]] = {}
+        for result in ack.results:
+            status = status_names.get(result.status)
+            if status is None or result.update_id in results:
+                raise ValueError("point returned an invalid masterdata result")
+            results[result.update_id] = (status, result.error_code or None)
+        expected_ids = {update.update_id for update in updates}
+        if set(results) != expected_ids:
+            raise ValueError("point did not acknowledge every masterdata update")
+        return results
+    except (WebSocketDisconnect, OSError, RuntimeError) as error:
+        raise ConnectionError(f"masterdata WebSocket delivery failed: {error}") from error
+    finally:
+        conn.pending_masterdata_acks.pop(batch_id, None)
+
+
+def _acknowledge_masterdata(
+    conn: Conn,
+    ack: ws_pb.MasterdataBatchAck,
+) -> None:
+    future = conn.pending_masterdata_acks.get(ack.batch_id)
+    if future is None or future.done():
+        log.warning(
+            "Ignoring unexpected masterdata acknowledgement point=%s batch=%s",
+            conn.point_id,
+            ack.batch_id,
+        )
+        return
+    future.set_result(ack)
+
+
+async def _receive_outbox_batch(conn: Conn, batch: ws_pb.OutboxBatch) -> None:
+    frame = ws_pb.Frame()
+    ack = frame.outbox_batch_ack
+    ack.batch_id = batch.batch_id
+    if not batch.batch_id:
+        ack.error_code = "invalid_batch"
+        ack.message = "batch_id is required"
+        await conn.send(frame)
+        return
+
+    try:
+        events = [
+            OutboxEventRequest(
+                event_id=UUID(event.event_id),
+                type=event.type,
+                occurred_at=datetime.fromtimestamp(
+                    event.occurred_at_unix_ms / 1000,
+                    tz=timezone.utc,
+                ),
+                data=(
+                    MessageToDict(event.data, preserving_proto_field_name=True)
+                    if event.HasField("data")
+                    else {}
+                ),
+            )
+            for event in batch.events
+        ]
+        request = OutboxRequest(point_id=UUID(conn.point_id), events=events)
+    except (ValidationError, ValueError, OverflowError, OSError) as error:
+        ack.error_code = "invalid_body"
+        ack.message = str(error)
+        await conn.send(frame)
+        return
+
+    source_ip = None
+    if conn.ws.client is not None:
+        try:
+            source_ip = ip_address(conn.ws.client.host)
+        except ValueError:
+            pass
+
+    try:
+        results = await app.state.fleet_service.receive_outbox(
+            request,
+            f"Bearer {conn.token}",
+            source_ip,
+        )
+    except ApiError as error:
+        ack.retryable = error.status_code >= 500
+        ack.error_code = error.error_code
+        ack.message = error.message
+    except Exception as error:
+        log.exception("point=%s protobuf outbox processing failed", conn.point_id)
+        ack.retryable = True
+        ack.error_code = "internal_error"
+        ack.message = str(error)
+    else:
+        statuses = {
+            "accepted": ws_pb.OUTBOX_EVENT_STATUS_ACCEPTED,
+            "duplicate": ws_pb.OUTBOX_EVENT_STATUS_DUPLICATE,
+            "rejected": ws_pb.OUTBOX_EVENT_STATUS_REJECTED,
+        }
+        for result in results:
+            item = ack.results.add()
+            item.event_id = str(result.event_id)
+            item.status = statuses[result.status]
+            item.error_code = result.error_code or ""
+
+    await conn.send(frame)
 
 
 # ---------- авторизация ----------
@@ -267,7 +453,11 @@ async def lifespan(_: FastAPI):
     hb_task = asyncio.create_task(heartbeat())
     fleet_mq = RabbitMQ(fleet_settings)
     fleet_service = FleetSyncService(
-        fleet_settings, session_factory, fleet_mq, http
+        fleet_settings,
+        session_factory,
+        fleet_mq,
+        http,
+        update_sender=send_masterdata_batch,
     )
     fleet_mq.set_handlers(
         fleet_service.ingest_masterdata,
@@ -365,7 +555,7 @@ async def ws_endpoint(ws: WebSocket):
         return
     point_id = hello.point_id
 
-    conn = Conn(ws=ws, point_id=point_id)
+    conn = Conn(ws=ws, point_id=point_id, token=hello.token)
     old = connections.get(point_id)
     connections[point_id] = conn            # реестр меняем ДО закрытия старого
     try:
@@ -390,8 +580,11 @@ async def ws_endpoint(ws: WebSocket):
                 case "ping":
                     await conn.send(pong_frame())
                 case "outbox_ready":
-                    # данные точка пошлёт по REST сама (TrySync); тут только сигнал вверх
                     await emit(outbox_ready_event(point_id, frame.outbox_ready.count))
+                case "outbox_batch":
+                    await _receive_outbox_batch(conn, frame.outbox_batch)
+                case "masterdata_batch_ack":
+                    _acknowledge_masterdata(conn, frame.masterdata_batch_ack)
                 case _:
                     await conn.send(error_frame(ws_pb.ERROR_CODE_BAD_MESSAGE, "неподдерживаемый кадр"))
     except WebSocketDisconnect:
@@ -405,6 +598,9 @@ async def ws_endpoint(ws: WebSocket):
             del connections[point_id]
             log.info("point=%s offline", point_id)
             await emit(offline_event(point_id))
+        for pending in conn.pending_masterdata_acks.values():
+            if not pending.done():
+                pending.set_exception(ConnectionError("point WebSocket disconnected"))
 
 
 # ---------- внутренний API (для Fleet Sync; JSON — запасной путь, основной — RabbitMQ) ----------

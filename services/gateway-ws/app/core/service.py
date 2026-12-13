@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from ipaddress import IPv4Address, IPv6Address
 from typing import Any
@@ -17,7 +18,12 @@ from app.api.schemas import (
     PointProvisionRequest,
     PointProvisionResponse,
 )
-from app.core.errors import ApiError, BrokerUnavailable, InvalidMasterdata
+from app.core.errors import (
+    ApiError,
+    BrokerUnavailable,
+    InvalidMasterdata,
+    PermanentDeliveryError,
+)
 from app.core.security import (
     create_point_token,
     create_push_token,
@@ -39,6 +45,10 @@ from app import gateway_mq_pb2
 log = logging.getLogger("fleet-sync")
 EVENT_TYPE_PATTERN = re.compile(r"[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*\Z")
 DELIVERY_LEASE_SECONDS = 60
+UpdateSender = Callable[
+    [UUID, list[PointUpdate]],
+    Awaitable[dict[int, tuple[str, str | None]]],
+]
 
 
 class FleetSyncService:
@@ -48,11 +58,13 @@ class FleetSyncService:
         sessions: async_sessionmaker[AsyncSession],
         rabbitmq: RabbitMQ,
         http: httpx.AsyncClient,
+        update_sender: UpdateSender,
     ) -> None:
         self._settings = settings
         self._sessions = sessions
         self._rabbitmq = rabbitmq
         self._http = http
+        self._update_sender = update_sender
         self._delivery_wakeup = asyncio.Event()
 
     async def provision_point(
@@ -414,6 +426,8 @@ class FleetSyncService:
                     if update.next_attempt_at > now:
                         break
                     due_rights.append(update)
+                    if len(due_rights) >= self._settings.max_outbox_events:
+                        break
                 updates = due_rights
                 if not pending_rights:
                     pending_masterdata = await update_repository.pending_for_point(
@@ -423,6 +437,8 @@ class FleetSyncService:
                         if update.next_attempt_at > now:
                             break
                         updates.append(update)
+                        if len(updates) >= self._settings.max_outbox_events:
+                            break
             if point is None or not updates:
                 return
             await self._send_updates(point, updates)
@@ -433,72 +449,28 @@ class FleetSyncService:
     async def _send_updates(self, point: Point, updates: list[PointUpdate]) -> None:
         update_ids = [update.update_id for update in updates]
         now = datetime.now(timezone.utc)
-        url_host = f"[{point.vpn_ip}]" if ":" in point.vpn_ip else point.vpn_ip
-        url = (
-            f"{self._settings.point_sync_scheme}://{url_host}:"
-            f"{self._settings.point_sync_port}{self._settings.point_sync_path}"
-        )
-        body = {
-            "point_id": str(point.point_id),
-            "updates": [
-                {
-                    "update_id": update.update_id,
-                    "kind": update.kind,
-                    "version": update.version,
-                    "priority": update.priority,
-                    "created_at": update.created_at.isoformat(),
-                    "payload": update.payload,
-                }
-                for update in updates
-            ],
-        }
         try:
-            response = await self._http.post(
-                url,
-                json=body,
-                headers={
-                    "Authorization": "Bearer "
-                    + create_push_token(self._settings.push_secret, point.point_id)
-                },
-                timeout=10.0,
-            )
-            response.raise_for_status()
-            response_body = response.json()
-            if not isinstance(response_body, dict):
-                raise ValueError("point response must be an object")
-            result_rows = response_body.get("results")
-            if not isinstance(result_rows, list):
-                raise ValueError("point response must contain a results array")
-            results: dict[int, tuple[str, str | None]] = {}
-            for row in result_rows:
-                if not isinstance(row, dict):
-                    raise ValueError("point result must be an object")
-                update_id = row.get("update_id")
-                status = row.get("status")
-                if type(update_id) is not int or status not in {
-                    "applied",
-                    "duplicate",
-                    "rejected",
-                    "skipped",
-                }:
-                    raise ValueError("point result has invalid update_id or status")
-                error_code = row.get("error_code")
-                if error_code is not None and not isinstance(error_code, str):
-                    raise ValueError("point error_code must be a string or null")
-                results[update_id] = (status, error_code)
-            if len(results) != len(result_rows) or set(results) != set(update_ids):
-                raise ValueError("point response does not contain every update result")
-        except httpx.HTTPStatusError as error:
-            status_code = error.response.status_code
-            permanent = 400 <= status_code < 500 and status_code not in {408, 429}
+            results = await self._update_sender(point.point_id, updates)
+            if not isinstance(results, dict) or set(results) != set(update_ids):
+                raise ValueError("point acknowledgement does not cover every update")
+            for update_id, result in results.items():
+                if (
+                    not isinstance(result, tuple)
+                    or len(result) != 2
+                    or result[0]
+                    not in {"applied", "duplicate", "rejected", "skipped"}
+                    or (result[1] is not None and not isinstance(result[1], str))
+                ):
+                    raise ValueError(f"point returned an invalid result for update {update_id}")
+        except PermanentDeliveryError as error:
             await self._record_delivery_failure(
                 update_ids,
                 now,
                 str(error),
-                permanent=permanent,
+                permanent=True,
             )
             return
-        except (httpx.HTTPError, ValueError) as error:
+        except Exception as error:
             await self._record_delivery_failure(
                 update_ids,
                 now,

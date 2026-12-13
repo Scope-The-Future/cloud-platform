@@ -5,6 +5,8 @@ syntax = "proto3";
 
 package restaurant.gateway.v1;
 
+import "google/protobuf/struct.proto";
+
 option csharp_namespace = "Restaurant.Gateway.V1";
 
 message Frame {
@@ -16,13 +18,17 @@ message Frame {
     OutboxReady outbox_ready = 5;        // точка -> шлюз: «в outbox лежат события»
     UpdateAvailable update_available = 6;  // шлюз -> точка: «есть обновление»
     Error error = 7;
+    OutboxBatch outbox_batch = 8;         // точка -> шлюз: события локального outbox
+    OutboxBatchAck outbox_batch_ack = 9;  // шлюз -> точка: результат приёма batch
+    MasterdataBatch masterdata_batch = 10; // шлюз -> точка: обновления для применения
+    MasterdataBatchAck masterdata_batch_ack = 11; // точка -> шлюз: результат применения
   }
 }
 
 message Hello {
   string point_id = 1;
   string token = 2;
-  uint32 protocol_version = 3;           // сейчас 1
+  uint32 protocol_version = 3;           // сейчас 2 (см. PROTOCOL_VERSION в app/main.py)
 }
 
 message HelloOk {
@@ -41,6 +47,72 @@ message UpdateAvailable {
   string kind = 1;                       // строкой намеренно: состав kind в документах не зафиксирован
   optional int64 version = 2;
   string notice_id = 3;                  // точка дедуплицирует по нему (доставка at-least-once)
+}
+
+message OutboxBatch {
+  string batch_id = 1;                    // UUID для корреляции ACK; повторы дедуплицируются по event_id
+  repeated OutboxEvent events = 2;
+}
+
+message OutboxEvent {
+  string event_id = 1;                    // UUID, ключ идемпотентности
+  string type = 2;
+  int64 occurred_at_unix_ms = 3;
+  google.protobuf.Struct data = 4;
+}
+
+enum OutboxEventStatus {
+  OUTBOX_EVENT_STATUS_UNSPECIFIED = 0;
+  OUTBOX_EVENT_STATUS_ACCEPTED = 1;
+  OUTBOX_EVENT_STATUS_DUPLICATE = 2;
+  OUTBOX_EVENT_STATUS_REJECTED = 3;
+}
+
+message OutboxEventResult {
+  string event_id = 1;
+  OutboxEventStatus status = 2;
+  string error_code = 3;
+}
+
+message OutboxBatchAck {
+  string batch_id = 1;
+  repeated OutboxEventResult results = 2;
+  bool retryable = 3;                     // true: точка должна повторить batch
+  string error_code = 4;
+  string message = 5;
+}
+
+message MasterdataBatch {
+  string batch_id = 1;
+  repeated MasterdataUpdate updates = 2;
+}
+
+message MasterdataUpdate {
+  uint64 update_id = 1;
+  string kind = 2;
+  optional int64 version = 3;
+  int32 priority = 4;
+  int64 created_at_unix_ms = 5;
+  google.protobuf.Struct payload = 6;
+}
+
+enum MasterdataUpdateStatus {
+  MASTERDATA_UPDATE_STATUS_UNSPECIFIED = 0;
+  MASTERDATA_UPDATE_STATUS_APPLIED = 1;
+  MASTERDATA_UPDATE_STATUS_DUPLICATE = 2;
+  MASTERDATA_UPDATE_STATUS_REJECTED = 3;
+  MASTERDATA_UPDATE_STATUS_SKIPPED = 4;
+}
+
+message MasterdataUpdateResult {
+  uint64 update_id = 1;
+  MasterdataUpdateStatus status = 2;
+  string error_code = 3;
+}
+
+message MasterdataBatchAck {
+  string batch_id = 1;
+  repeated MasterdataUpdateResult results = 2;
 }
 
 enum ErrorCode {

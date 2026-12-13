@@ -17,9 +17,31 @@ f = ws.Frame(); f.outbox_ready.count = 3
 assert f.SerializeToString().hex() == "2a020803"
 
 # round-trip и выбор варианта oneof
-f = ws.Frame(); f.hello.point_id = "p1"; f.hello.token = "t"; f.hello.protocol_version = 1
+f = ws.Frame(); f.hello.point_id = "p1"; f.hello.token = "t"; f.hello.protocol_version = 2
 g = ws.Frame.FromString(f.SerializeToString())
-assert g.WhichOneof("body") == "hello" and g.hello.point_id == "p1" and g.hello.protocol_version == 1
+assert g.WhichOneof("body") == "hello" and g.hello.point_id == "p1" and g.hello.protocol_version == 2
+
+outbox = ws.Frame()
+outbox.outbox_batch.batch_id = "batch-1"
+event = outbox.outbox_batch.events.add()
+event.event_id = "event-1"
+event.type = "order.created"
+event.occurred_at_unix_ms = 1
+event.data.fields["test"].bool_value = True
+round_trip = ws.Frame.FromString(outbox.SerializeToString())
+assert round_trip.WhichOneof("body") == "outbox_batch"
+assert round_trip.outbox_batch.events[0].data.fields["test"].bool_value
+
+masterdata = ws.Frame()
+masterdata.masterdata_batch.batch_id = "batch-2"
+update = masterdata.masterdata_batch.updates.add()
+update.update_id = 42
+update.kind = "rights"
+update.payload.fields["enabled"].bool_value = True
+round_trip = ws.Frame.FromString(masterdata.SerializeToString())
+assert round_trip.WhichOneof("body") == "masterdata_batch"
+assert round_trip.masterdata_batch.updates[0].update_id == 42
+assert not round_trip.masterdata_batch.updates[0].HasField("version")
 
 # optional version: отсутствие отличается от 0
 u = ws.Frame(); u.update_available.kind = "master_data"; u.update_available.notice_id = "n"

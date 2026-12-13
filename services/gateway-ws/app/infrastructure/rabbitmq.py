@@ -47,19 +47,37 @@ class RabbitMQ:
             return "connecting"
         return "connected"
 
+    async def connect(self) -> None:
+        """Establish a connection and set up consumers once (used by ``run`` and tests)."""
+        self._connection = await aio_pika.connect_robust(
+            host=self._settings.rabbitmq_host,
+            port=self._settings.rabbitmq_port,
+            login=self._settings.rabbitmq_user,
+            password=self._settings.rabbitmq_password,
+            virtualhost=self._settings.rabbitmq_vhost,
+            client_properties={"connection_name": "fleet-sync"},
+        )
+        try:
+            await self._setup_consumers()
+        except BaseException:
+            await self.close()
+            raise
+
+    async def close(self) -> None:
+        self._events_exchange = None
+        connection = self._connection
+        self._connection = None
+        if connection is not None:
+            try:
+                await connection.close()
+            except Exception:
+                log.exception("Error closing RabbitMQ connection")
+
     async def run(self) -> None:
         delay = 1.0
         while True:
             try:
-                self._connection = await aio_pika.connect_robust(
-                    host=self._settings.rabbitmq_host,
-                    port=self._settings.rabbitmq_port,
-                    login=self._settings.rabbitmq_user,
-                    password=self._settings.rabbitmq_password,
-                    virtualhost=self._settings.rabbitmq_vhost,
-                    client_properties={"connection_name": "fleet-sync"},
-                )
-                await self._setup_consumers()
+                await self.connect()
                 delay = 1.0
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -67,14 +85,7 @@ class RabbitMQ:
             except Exception:
                 log.exception("RabbitMQ connection failed; retrying in %.0fs", delay)
             finally:
-                self._events_exchange = None
-                connection = self._connection
-                self._connection = None
-                if connection is not None:
-                    try:
-                        await connection.close()
-                    except Exception:
-                        log.exception("Error closing RabbitMQ connection")
+                await self.close()
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30.0)
 
