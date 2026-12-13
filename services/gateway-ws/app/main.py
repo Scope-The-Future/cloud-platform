@@ -428,14 +428,19 @@ async def _receive_business_request(conn: Conn, frame: ws_pb.Frame) -> None:
         request = frame.place_online_order
         if (
             not request.request_id
-            or not request.idempotency_key
             or not request.guest_id
             or request.point_id != conn.point_id
         ):
-            await conn.send(_business_response(request.request_id, "place_online_order", error_code="invalid_request", message="request_id, guest_id, idempotency_key and matching point_id are required"))
+            await conn.send(_business_response(request.request_id, "place_online_order", error_code="invalid_request", message="request_id, guest_id and matching point_id are required"))
             return
         order = MessageToDict(request.order, preserving_proto_field_name=True) if request.HasField("order") else {}
         order["point_id"] = request.point_id
+        idempotency_key = request.idempotency_key or str(
+            order.get("operation_id") or order.get("operationId") or ""
+        )
+        if not idempotency_key:
+            await conn.send(_business_response(request.request_id, "place_online_order", error_code="invalid_request", message="operationId is required in the order DTO"))
+            return
         await _business_http(
             conn, request.request_id, "place_online_order", "POST",
             f"{ORDER_SERVICE_URL}/internal/v1/business/orders",
@@ -443,7 +448,7 @@ async def _receive_business_request(conn: Conn, frame: ws_pb.Frame) -> None:
             headers={
                 "X-Internal-Token": INTERNAL_TOKEN,
                 "X-Guest-Id": request.guest_id,
-                "Idempotency-Key": request.idempotency_key,
+                "Idempotency-Key": idempotency_key,
             },
         )
         return
