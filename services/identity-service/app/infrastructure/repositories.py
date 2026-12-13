@@ -9,7 +9,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.core.types import BOOTSTRAP_LOCK, KEY_ROTATED, KEY_ROTATION_LOCK, BootstrapUser, PendingEvent
 from app.db.models import (
     AuditEvent, OutboxEvent, RevokedAccessToken, Role, RolePermission,
-    SchemaMigration, Session, SigningKey, User, UserAssignment,
+    Session, SigningKey, User, UserAssignment,
 )
 
 
@@ -162,9 +162,6 @@ class BootstrapRepository:
 
     async def lock_bootstrap(self) -> None:
         await self._session.execute(text('SELECT pg_advisory_xact_lock(:lock)'), {'lock': BOOTSTRAP_LOCK})
-
-    async def has_migration(self, version: int) -> bool:
-        return await self._session.scalar(select(exists().where(SchemaMigration.version == version)))
 
     async def sysadmin_role_id(self) -> UUID | None:
         return (await self._session.execute(select(Role.id).where(

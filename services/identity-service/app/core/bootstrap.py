@@ -17,10 +17,6 @@ class BootstrapService:
         encoded = await asyncio.to_thread(self._hash_password, password)
         async with self._uow.transaction():
             await self._uow.bootstrap.lock_bootstrap()
-            if not await self._uow.bootstrap.has_migration(1):
-                raise RuntimeError('Run alembic upgrade head before bootstrap')
-            if not await self._uow.bootstrap.has_migration(2):
-                raise RuntimeError('Run alembic upgrade head before bootstrap')
             role_id = await self._uow.bootstrap.sysadmin_role_id()
             if role_id is None:
                 raise RuntimeError('MFA-protected sysadmin role is missing')

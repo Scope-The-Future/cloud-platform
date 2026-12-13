@@ -1,36 +1,55 @@
-# Передача identity DB в infra
+# Миграции identity через Alembic
 
-PostgreSQL 16+ из infra/global-server, общая существующая БД, схема identity, UTF-8, UTC. Миграции выполняются Alembic отдельным deployment job:
-0001_identity → 0002_roles → 0003_outbox_delivery. Старые SQL-маркеры 001/002 принимаются
-без повторного seed и потери данных. Выполнять из services/identity-service:
+Используются PostgreSQL 16+ из infra/global-server и схема identity в существующей
+общей БД. Таблицы описаны ORM-моделями в app/db/models.py. Создание схемы выполняют
+самостоятельные Python-ревизии в db/alembic/versions; ревизии не импортируют модели
+приложения и не читают внешние SQL-файлы.
+
+- 0001_identity: схема, таблицы через op.create_table, ограничения, индексы и триггер аудита.
+- 0002_roles: начальные контексты, группы, роли и права через op.bulk_insert.
+- 0003_outbox_delivery: поля доставки outbox и последовательность версий кеша.
+- 0004_runtime_permissions: права заранее созданной роли identity_app и удаление
+  устаревшей таблицы schema_migrations, если она осталась от предыдущего развёртывания.
+
+PostgreSQL DDL для триггера и GRANT/REVOKE находится внутри соответствующих ревизий.
+Версия хранится только в public.identity_alembic_version. Runtime и bootstrap не
+создают таблицы и не применяют миграции. Bootstrap создаёт администратора после
+успешного завершения migration-job.
+
+Из services/identity-service, с окружением владельца БД от infra:
 
 ```sh
 python -m pip install -r db/bootstrap-requirements.txt
-# POSTGRES_* владельца общей БД или DATABASE_URL / DATABASE_URL_FILE выдаёт infra.
 alembic upgrade head
-alembic current
-python db/grant_runtime.py
 python db/bootstrap.py
 ```
 
-Роль identity_app создаётся заданием infra/global-server/identity-migrate в существующем postgres. Новая БД или PostgreSQL-контейнер не создаётся. Bootstrap получает отдельные
-IDENTITY_ADMIN_LOGIN и IDENTITY_ADMIN_PASSWORD / IDENTITY_ADMIN_PASSWORD_FILE.
-Миграции сериализуются advisory lock и выполняются транзакционно. Источник версии —
-public.identity_alembic_version; identity.schema_migrations сохраняется как маркер старых 001/002.
-Повторный upgrade head безопасен. Прямой запуск старых SQL-файлов больше не является
-процедурой развёртывания. Runtime и bootstrap не создают схему и не применяют каталог.
+Миграции выполняются транзакционно под advisory lock. Повторный upgrade head не
+повторяет уже применённые ревизии. Для новых изменений обновить ORM-модели и создать
+`alembic revision --autogenerate -m "description"`; затем дополнить новую ревизию
+начальными данными или правами на новые объекты, если это нужно.
 
-Для следующего изменения: изменить модели, создать
-`alembic revision --autogenerate -m "description"`, проверить сгенерированную ревизию
-и выполнить `alembic upgrade head` отдельным job. Downgrade 0003 поддерживается;
-откат 0001/0002 запрещён, чтобы не удалять учётные данные, каталог и аудит.
-Перед откатом 0003 остановить worker новой версии, которым нужны lease-поля.
+## Ранее развёрнутые базы
+
+База с Alembic-версией 0003_outbox_delivery применит только 0004: пользовательские
+данные и каталог останутся на месте. Переписанные 0001/0002 выполняются для новой
+схемы. Автоматического принятия базы лишь по старым SQL-маркерам больше нет.
+Существующую схему без Alembic-версии нельзя запускать как пустую: её перенос требует
+отдельного сопоставления состояния схемы и версии; автоматически stamp не выполняется.
+Разрушительный downgrade каталога, схемы и runtime-прав отключён.
 
 ## Доступы infra
 
-Создать отдельного владельца/мигратора и runtime-пользователя. Runtime не владеет схемой и не имеет CREATE, TRUNCATE, DELETE аудита или UPDATE аудита. Не выдавать superuser. После создания роли identity_app применить grants.sql владельцем. Пароли генерирует infra и хранит в менеджере секретов. DATABASE_URL должен использовать TLS с проверкой сертификата вне доверенного локального окружения. Настроить резервное копирование/PITR и проверить восстановление. Ключ шифрования хранить и резервировать отдельно от БД.
+Роль identity_app заранее создаёт администратор существующего PostgreSQL.
+Приложение и Compose не создают роли и не меняют их пароли. Мигратор должен иметь
+права создания схемы и выдачи прав на её объекты. Ревизия 0004 выдаёт runtime DML
+и доступ к последовательностям, исключая UPDATE/DELETE аудита; CREATE, TRUNCATE
+и владение объектами не выдаются. При последующем добавлении таблиц выдачу прав
+нужно включать в соответствующую новую ревизию.
 
-Требуемые настройки приложения: DATABASE_URL, KEY_ENCRYPTION_KEY, идентификатор версии ключа шифрования, JWT_ISSUER, JWT_AUDIENCE, REDIS_URL, RABBITMQ_URL. Значения секретов в пакет не включены. Администратор создаётся отдельной bootstrap-процедурой приложения с Argon2id и обязательным MFA, без стандартного пароля.
+Секреты поступают из infra через окружение или secret-файлы. Bootstrap использует
+IDENTITY_ADMIN_LOGIN и IDENTITY_ADMIN_PASSWORD / IDENTITY_ADMIN_PASSWORD_FILE.
+Соединения, Redis и RabbitMQ настраиваются по общему контракту в README сервиса.
 
 ## Состав схемы
 

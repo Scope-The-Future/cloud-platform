@@ -2,7 +2,7 @@
 import asyncio
 from alembic import context
 from sqlalchemy import text
-from app.config import read_secret, read_database_url
+from app.config import read_database_url
 from app.db.database import build_engine
 from app.db.models import Base
 
@@ -28,5 +28,5 @@ async def run():
 
 
 if context.is_offline_mode():
-    raise RuntimeError('Online migrations are required to safely adopt legacy identity databases')
+    raise RuntimeError('Run migrations online to hold the PostgreSQL deployment lock')
 asyncio.run(run())

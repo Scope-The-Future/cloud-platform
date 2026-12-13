@@ -1,4 +1,4 @@
-"""Mappings of migration 001. SQL migrations remain the schema authority.
+"""ORM mappings. Python Alembic revisions are the schema authority.
 
 No relationships are loaded implicitly and metadata.create_all is never called
 by the application. Audit immutability is enforced by the migration's trigger.
@@ -18,12 +18,6 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 class Base(DeclarativeBase):
     metadata = MetaData(schema='identity')
-
-
-class SchemaMigration(Base):
-    __tablename__ = 'schema_migrations'
-    version: Mapped[int] = mapped_column(Integer, primary_key=True)
-    applied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text('now()'))
 
 
 class User(Base):

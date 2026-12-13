@@ -47,7 +47,8 @@ SQL выполняется в репозиториях. На запрос и и�
 identity-service. Мигратор использует владельца общей БД из infra, runtime — роль
 identity_app с отдельным паролем. Роль создаёт infra; приложение роли не создаёт.
 
-Мигратор исполняет `alembic upgrade head` и `python db/grant_runtime.py` из setup-образа.
+Мигратор исполняет `alembic upgrade head` из setup-образа. Python-ревизии создают
+схему, таблицы, индексы, каталог ролей и права runtime; отдельных SQL-файлов нет.
 Bootstrap запускает `python db/bootstrap.py`, требует готовую схему и каталог,
 получает IDENTITY_ADMIN_LOGIN и IDENTITY_ADMIN_PASSWORD / IDENTITY_ADMIN_PASSWORD_FILE.
 Повторный bootstrap сохраняет пароль и назначения, не повышает права существующего
@@ -55,8 +56,8 @@ Bootstrap запускает `python db/bootstrap.py`, требует готов
 
 Таблицы сервиса находятся в схеме identity общей БД. Версии Alembic хранятся в
 `public.identity_alembic_version`, чтобы не конфликтовать с миграциями других сервисов.
-Ревизии: 0001_identity → 0002_roles → 0003_outbox_delivery. Старые SQL-маркеры 001/002
-могут быть приняты без повторного seed. Новые миграции выполнять отдельным job;
+Ревизии: 0001_identity → 0002_roles → 0003_outbox_delivery → 0004_runtime_permissions.
+Новые миграции выполнять отдельным job;
 приложение при старте не создаёт и не изменяет схему.
 
 ## API и ключи
