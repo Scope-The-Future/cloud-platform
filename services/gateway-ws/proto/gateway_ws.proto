@@ -1,0 +1,57 @@
+// WebSocket-протокол точка <-> gateway-ws. Каждое WS-сообщение — ровно один БИНАРНЫЙ кадр Frame.
+// Эволюция: номера полей не переиспользуются; неизвестные поля и варианты oneof получатель
+// игнорирует; новое добавляется под новыми номерами; несовместимое — новый protocol_version.
+syntax = "proto3";
+
+package restaurant.gateway.v1;
+
+option csharp_namespace = "Restaurant.Gateway.V1";
+
+message Frame {
+  oneof body {
+    Hello hello = 1;                     // точка -> шлюз, первый кадр
+    HelloOk hello_ok = 2;                // шлюз -> точка
+    Ping ping = 3;                       // шлюз -> точка (heartbeat); точка также может слать
+    Pong pong = 4;
+    OutboxReady outbox_ready = 5;        // точка -> шлюз: «в outbox лежат события»
+    UpdateAvailable update_available = 6;  // шлюз -> точка: «есть обновление»
+    Error error = 7;
+  }
+}
+
+message Hello {
+  string point_id = 1;
+  string token = 2;
+  uint32 protocol_version = 3;           // сейчас 1
+}
+
+message HelloOk {
+  int64 server_time_unix_ms = 1;
+  uint32 heartbeat_sec = 2;
+}
+
+message Ping {}
+message Pong {}
+
+message OutboxReady {
+  uint32 count = 1;
+}
+
+message UpdateAvailable {
+  string kind = 1;                       // строкой намеренно: состав kind в документах не зафиксирован
+  optional int64 version = 2;
+  string notice_id = 3;                  // точка дедуплицирует по нему (доставка at-least-once)
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_AUTH_FAILED = 1;
+  ERROR_CODE_BAD_MESSAGE = 2;            // не protobuf, текстовый кадр или неподдерживаемый вариант
+  ERROR_CODE_UNSUPPORTED_VERSION = 3;
+  ERROR_CODE_INTERNAL = 4;
+}
+
+message Error {
+  ErrorCode code = 1;
+  string message = 2;
+}

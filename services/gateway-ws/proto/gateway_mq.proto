@@ -1,0 +1,55 @@
+// Сообщения RabbitMQ между Fleet Sync и gateway-ws (внутри облака).
+// content_type = application/x-protobuf; AMQP-свойство type = имя сообщения (напр. restaurant.gateway.v1.Notice).
+syntax = "proto3";
+
+package restaurant.gateway.v1;
+
+option csharp_namespace = "Restaurant.Gateway.V1";
+
+// Fleet Sync -> шлюз: exchange fleet.notify, ключ "notify", очередь gateway.notify
+message Notice {
+  string point_id = 1;
+  string kind = 2;
+  optional int64 version = 3;
+  string notice_id = 4;
+}
+
+// Шлюз -> Fleet Sync: exchange gateway.events (topic). Ключ маршрутизации не нужно разбирать из тела:
+//   point.online | point.offline | point.outbox_ready | notice.delivered | notice.failed | gateway.started
+message GatewayEvent {
+  string gateway_id = 1;
+  int64 ts_unix_ms = 2;
+  oneof event {
+    PointOnline point_online = 10;
+    PointOffline point_offline = 11;
+    PointOutboxReady point_outbox_ready = 12;
+    NoticeResult notice_result = 13;
+    GatewayStarted gateway_started = 14;
+  }
+}
+
+message PointOnline { string point_id = 1; }
+message PointOffline { string point_id = 1; }
+message PointOutboxReady {
+  string point_id = 1;
+  uint32 count = 2;
+}
+
+enum FailReason {
+  FAIL_REASON_UNSPECIFIED = 0;
+  FAIL_REASON_OFFLINE = 1;
+  FAIL_REASON_SEND_FAILED = 2;
+  FAIL_REASON_INTERNAL_ERROR = 3;
+}
+
+message NoticeResult {
+  string point_id = 1;
+  string notice_id = 2;
+  string kind = 3;
+  optional int64 version = 4;
+  bool delivered = 5;
+  FailReason reason = 6;                 // заполнено, если delivered = false
+}
+
+// Шлюз перезапущен: все его точки считать offline, сверить по GET /internal/connections
+message GatewayStarted {}
