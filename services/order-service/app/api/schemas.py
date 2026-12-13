@@ -1,35 +1,44 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class OrderItemRequest(BaseModel):
-    dish_id: str
-    quantity: int = Field(gt=0)
-    modifier_option_ids: list[str] = Field(default_factory=list)
+    dish_id: str = Field(min_length=1, max_length=128)
+    quantity: int = Field(gt=0, le=1000)
+    modifier_option_ids: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("modifier_option_ids")
+    @classmethod
+    def _validate_modifiers(cls, value: list[str]) -> list[str]:
+        for option_id in value:
+            if not option_id or len(option_id) > 128:
+                raise ValueError("modifier option id is invalid")
+        if len(value) != len(set(value)):
+            raise ValueError("modifier_option_ids must be unique")
+        return value
 
 
 class CreateOrderRequest(BaseModel):
-    point_id: str
-    items: list[OrderItemRequest] = Field(min_length=1)
+    point_id: str = Field(min_length=1, max_length=128)
+    items: list[OrderItemRequest] = Field(min_length=1, max_length=100)
 
 
 class PaymentEventRequest(BaseModel):
-    message_id: str
+    message_id: str = Field(min_length=1, max_length=128)
     order_id: str
-    event_type: str
-    transaction_id: str | None = None
-    amount: float | None = None
-    reason: str | None = None
+    event_type: str = Field(min_length=1, max_length=64)
+    transaction_id: str | None = Field(default=None, max_length=128)
+    amount: float | None = Field(default=None, ge=0)
+    reason: str | None = Field(default=None, max_length=256)
 
 
 class PointEventRequest(BaseModel):
-    point_id: str
-    event_id: str
+    point_id: str = Field(min_length=1, max_length=128)
+    event_id: str = Field(min_length=1, max_length=128)
     order_id: str
-    status: str
-    reason: str | None = None
+    status: str = Field(min_length=1, max_length=24)
+    reason: str | None = Field(default=None, max_length=256)
     occurred_at: datetime | None = None

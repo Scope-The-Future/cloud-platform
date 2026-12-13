@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -27,7 +26,8 @@ PAY_DEADLINE_SECONDS = int(os.getenv("PAY_DEADLINE_SECONDS", "900"))
 CONFIRM_DEADLINE_SECONDS = int(
     os.getenv("CONFIRM_DEADLINE_SECONDS", "900")
 )
-DEV_MODE = os.getenv("DEV_MODE", "1") == "1"
+DEV_MODE = os.getenv("DEV_MODE", "0") == "1"
+MAX_ORDER_TOTAL = Decimal("99999999.99")
 MENU_SERVICE_URL = os.getenv(
     "RESTAURANT_MENU_SERVICE_URL",
     "http://localhost:8002",
@@ -233,6 +233,13 @@ class OrderService:
                 unavailable_items=unavailable,
             )
 
+        if total > MAX_ORDER_TOTAL:
+            raise ApiError(
+                400,
+                "invalid_body",
+                "Order total is too large",
+            )
+
         created_at = now()
         order = OnlineOrder(
             id=uuid4(),
@@ -255,13 +262,20 @@ class OrderService:
         await self._repository.add_history(order, "guest")
         try:
             await self._session.flush()
+            await self._session.commit()
         except IntegrityError as exc:
+            await self._session.rollback()
+            existing = await self._repository.get_by_idempotency(
+                guest_id,
+                idempotency_key,
+            )
+            if existing and existing.request_hash == request_hash:
+                return serialize_order(existing), 200
             raise ApiError(
                 409,
                 "idempotency_conflict",
                 "Idempotency-Key is already used with another body",
             ) from exc
-        await self._session.commit()
         return serialize_order(order), 201
 
     async def get_order(
@@ -297,56 +311,92 @@ class OrderService:
         guest_id: str,
     ) -> dict[str, Any]:
         async with self._session.begin():
-            order = await self._repository.get_for_update(order_id)
+            order = await self._repository.get(order_id)
             self._require_guest(order, guest_id)
-            if (
-                order.status != "new"
-                or order.payment_status not in {"pending", "failed"}
-                or now() > order.pay_deadline
-            ):
-                raise ApiError(
-                    409,
-                    "invalid_state",
-                    "Order cannot be paid in its current state",
-                )
-
-            if PAYMENT_SERVICE_URL:
-                try:
-                    async with httpx.AsyncClient() as client:
-                        response = await client.post(
-                            f"{PAYMENT_SERVICE_URL}/api/v1/transactions",
-                            json={
-                                "order_id": str(order.id),
-                                "amount": money(order.total),
-                                "currency": order.currency,
-                            },
-                            timeout=5,
-                        )
-                        response.raise_for_status()
-                        payload = response.json()
-                except httpx.HTTPError as exc:
-                    raise ApiError(
-                        503,
-                        "payment_unavailable",
-                        "Payment service is unavailable",
-                    ) from exc
-            else:
-                payload = {
-                    "transaction_id": str(uuid4()),
-                    "confirmation": {"mode": "stub", "status": "pending"},
+            self._validate_payable(order)
+            if order.transaction_id:
+                return {
+                    "transaction_id": order.transaction_id,
+                    "confirmation": {"mode": "existing", "status": "pending"},
                 }
-            order.transaction_id = str(payload["transaction_id"])
-            order.updated_at = now()
+            amount = order.total
+            currency = order.currency
+
+        payload = await self._create_payment(order_id, amount, currency)
+
+        async with self._session.begin():
+            locked = await self._repository.get_for_update(order_id)
+            self._require_guest(locked, guest_id)
+            self._validate_payable(locked)
+            if locked.transaction_id:
+                return {
+                    "transaction_id": locked.transaction_id,
+                    "confirmation": {"mode": "existing", "status": "pending"},
+                }
+            locked.transaction_id = str(payload["transaction_id"])
+            locked.updated_at = now()
+
         return {
             "transaction_id": payload["transaction_id"],
             "confirmation": payload.get("confirmation", {}),
         }
+
+    def _validate_payable(self, order: OnlineOrder) -> None:
+        if (
+            order.status != "new"
+            or order.payment_status not in {"pending", "failed"}
+            or now() > order.pay_deadline
+        ):
+            raise ApiError(
+                409,
+                "invalid_state",
+                "Order cannot be paid in its current state",
+            )
+
+    async def _create_payment(
+        self,
+        order_id: UUID,
+        amount: Decimal,
+        currency: str,
+    ) -> dict[str, Any]:
+        if not PAYMENT_SERVICE_URL:
+            return {
+                "transaction_id": str(uuid4()),
+                "confirmation": {"mode": "stub", "status": "pending"},
+            }
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    f"{PAYMENT_SERVICE_URL}/api/v1/transactions",
+                    json={
+                        "order_id": str(order_id),
+                        "amount": money(amount),
+                        "currency": currency,
+                    },
+                    timeout=5,
+                )
+                response.raise_for_status()
+                payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ApiError(
+                503,
+                "payment_unavailable",
+                "Payment service is unavailable",
+            ) from exc
+        if not payload.get("transaction_id"):
+            raise ApiError(
+                502,
+                "payment_invalid_response",
+                "Payment service returned no transaction",
+            )
+        return payload
 
     async def cancel_order(
         self,
         order_id: UUID,
         guest_id: str,
     ) -> dict[str, Any]:
+        refund: tuple[UUID, Decimal, str] | None = None
         async with self._session.begin():
             order = await self._repository.get_for_update(order_id)
             self._require_guest(order, guest_id)
@@ -364,17 +414,48 @@ class OrderService:
             order.cancel_reason = "guest"
             if order.payment_status == "paid":
                 order.payment_status = "refund_pending"
+                refund = (order.id, order.total, order.currency)
             order.updated_at = now()
             await self._repository.add_history(order, "guest")
             await self._session.flush()
+        if refund:
+            await self._request_refund(*refund)
         return serialize_order(order)
+
+    async def _request_refund(
+        self,
+        order_id: UUID,
+        amount: Decimal,
+        currency: str,
+    ) -> None:
+        if not PAYMENT_SERVICE_URL:
+            return
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    f"{PAYMENT_SERVICE_URL}/api/v1/refunds",
+                    json={
+                        "order_id": str(order_id),
+                        "amount": money(amount),
+                        "currency": currency,
+                    },
+                    headers={"Idempotency-Key": f"refund:{order_id}"},
+                    timeout=5,
+                )
+                response.raise_for_status()
+        except httpx.HTTPError:
+            return
 
     async def handle_payment_event(
         self,
         message_id: str,
         event_type: str,
         order_id: UUID,
+        *,
+        amount: float | None = None,
+        transaction_id: str | None = None,
     ) -> None:
+        refund: tuple[UUID, Decimal, str] | None = None
         async with self._session.begin():
             if await self._repository.history_event_exists(message_id):
                 return
@@ -383,6 +464,18 @@ class OrderService:
                 return
             if await self._repository.history_event_exists(message_id):
                 return
+            if transaction_id and order.transaction_id and transaction_id != order.transaction_id:
+                raise ApiError(
+                    409,
+                    "payment_mismatch",
+                    "Payment event transaction does not match the order",
+                )
+            if amount is not None and abs(decimal(amount) - order.total) > Decimal("0.01"):
+                raise ApiError(
+                    409,
+                    "payment_mismatch",
+                    "Payment event amount does not match the order",
+                )
             if event_type == "payment.succeeded":
                 if order.status == "new" and order.payment_status in {
                     "pending",
@@ -395,6 +488,7 @@ class OrderService:
                     await self._add_paid_outbox(order)
                 elif order.status in {"cancelled", "closed_cancelled"}:
                     order.payment_status = "refund_pending"
+                    refund = (order.id, order.total, order.currency)
             elif event_type == "payment.failed" and order.status == "new":
                 order.payment_status = "failed"
             elif event_type == "refund.succeeded":
@@ -405,12 +499,15 @@ class OrderService:
                 order.payment_status = "refund_pending"
             order.updated_at = now()
             await self._repository.add_history(order, "payment", message_id)
+        if refund:
+            await self._request_refund(*refund)
 
     async def handle_point_event(
         self,
         payload: dict[str, Any],
     ) -> None:
         event_id = str(payload["event_id"])
+        refund: tuple[UUID, Decimal, str] | None = None
         async with self._session.begin():
             if await self._repository.history_event_exists(event_id):
                 return
@@ -452,12 +549,16 @@ class OrderService:
                 )
                 if order.payment_status == "paid":
                     order.payment_status = "refund_pending"
+                    refund = (order.id, order.total, order.currency)
             order.updated_at = now()
             await self._repository.add_history(order, "point", event_id)
+        if refund:
+            await self._request_refund(*refund)
 
     async def run_timers(self) -> int:
         current = now()
         processed = 0
+        refunds: list[tuple[UUID, Decimal, str]] = []
         async with self._session.begin():
             orders = await self._repository.list_due(current)
             for order in orders:
@@ -475,11 +576,14 @@ class OrderService:
                     order.status = "cancelled"
                     order.payment_status = "refund_pending"
                     order.cancel_reason = "point_timeout"
+                    refunds.append((order.id, order.total, order.currency))
                 else:
                     continue
                 order.updated_at = current
                 await self._repository.add_history(order, "timer")
                 processed += 1
+        for refund in refunds:
+            await self._request_refund(*refund)
         return processed
 
     async def list_outbox(self) -> list[dict[str, Any]]:
@@ -514,7 +618,7 @@ class OrderService:
                     return {"not_found": True}
                 response.raise_for_status()
                 payload = response.json()
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             if DEV_MODE:
                 return {
                     "accepts_online_orders": True,
@@ -551,8 +655,9 @@ class OrderService:
     async def _add_paid_outbox(self, order: OnlineOrder) -> None:
         body = {
             "kind": "online_order",
-            "version": None,
-            "points": [order.point_id],
+            "version": 2,
+            "point_id": order.point_id,
+            "event_type": "order.paid",
             "payload": {
                 "order_id": str(order.id),
                 "created_at": iso(order.created_at),
@@ -578,8 +683,8 @@ class OrderService:
         await self._repository.add_outbox(
             OrderOutbox(
                 order_id=order.id,
-                exchange="platform.masterdata",
-                routing_key="masterdata.order",
+                exchange="platform.events",
+                routing_key="point.order.paid",
                 message_id=str(order.id),
                 body=body,
             )

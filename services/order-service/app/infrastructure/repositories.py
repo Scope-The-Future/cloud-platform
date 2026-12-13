@@ -133,6 +133,16 @@ class OrderRepository:
                  & (OnlineOrder.pay_deadline < current))
                 | ((OnlineOrder.payment_status == "paid")
                    & (OnlineOrder.confirm_deadline < current))
-            )
+            ).with_for_update(skip_locked=True)
         )
         return result.scalars().all()
+
+    async def claim_outbox(self, limit: int) -> list[OrderOutbox]:
+        result = await self._session.execute(
+            select(OrderOutbox)
+            .where(OrderOutbox.published_at.is_(None))
+            .order_by(OrderOutbox.created_at.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return list(result.scalars().all())

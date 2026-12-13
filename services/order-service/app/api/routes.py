@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
 from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (
@@ -12,29 +15,36 @@ from app.api.schemas import (
     PaymentEventRequest,
     PointEventRequest,
 )
+from app.core.auth import guest_id_from_headers
 from app.core.errors import ApiError
 from app.core.service import OrderService
 from app.db.database import get_database_session
 
-
 router = APIRouter()
 
+INTERNAL_TOKEN = os.getenv("INTERNAL_TOKEN", "")
+DEV_MODE = os.getenv("DEV_MODE", "0") == "1"
 
-def guest_id_from_headers(
-    authorization: str | None,
-    x_guest_id: str | None,
-) -> str:
-    if x_guest_id:
-        return x_guest_id
-    if authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(None, 1)[1].strip()
-        if token:
-            return token
-    raise ApiError(
-        401,
-        "unauthorized",
-        "Bearer token is missing or invalid",
-    )
+
+def require_internal_token(
+    x_internal_token: str | None = Header(
+        default=None,
+        alias="X-Internal-Token",
+    ),
+) -> None:
+    if not INTERNAL_TOKEN:
+        if DEV_MODE:
+            return
+        raise ApiError(
+            503,
+            "internal_api_disabled",
+            "INTERNAL_TOKEN is not configured",
+        )
+    if not x_internal_token or not hmac.compare_digest(
+        x_internal_token,
+        INTERNAL_TOKEN,
+    ):
+        raise ApiError(401, "unauthorized", "Invalid internal token")
 
 
 @router.post("/api/v1/orders")
@@ -50,6 +60,12 @@ async def create_order(
             400,
             "invalid_body",
             "Idempotency-Key is required",
+        )
+    if len(idempotency_key) > 128:
+        raise ApiError(
+            400,
+            "invalid_body",
+            "Idempotency-Key is too long",
         )
     guest_id = guest_id_from_headers(authorization, x_guest_id)
     request_hash = hashlib.sha256(
@@ -114,7 +130,10 @@ async def cancel_order(
     return await OrderService(session).cancel_order(order_id, guest_id)
 
 
-@router.post("/internal/v1/payment-events")
+@router.post(
+    "/internal/v1/payment-events",
+    dependencies=[Depends(require_internal_token)],
+)
 async def payment_event(
     payload: PaymentEventRequest,
     session: AsyncSession = Depends(get_database_session),
@@ -127,11 +146,16 @@ async def payment_event(
         payload.message_id,
         payload.event_type,
         order_id,
+        amount=payload.amount,
+        transaction_id=payload.transaction_id,
     )
     return {"accepted": True}
 
 
-@router.post("/internal/v1/point-events")
+@router.post(
+    "/internal/v1/point-events",
+    dependencies=[Depends(require_internal_token)],
+)
 async def point_event(
     payload: PointEventRequest,
     session: AsyncSession = Depends(get_database_session),
@@ -144,14 +168,20 @@ async def point_event(
     return {"accepted": True}
 
 
-@router.post("/internal/v1/timers/run")
+@router.post(
+    "/internal/v1/timers/run",
+    dependencies=[Depends(require_internal_token)],
+)
 async def run_timers(
     session: AsyncSession = Depends(get_database_session),
 ) -> dict[str, int]:
     return {"processed": await OrderService(session).run_timers()}
 
 
-@router.get("/internal/v1/outbox")
+@router.get(
+    "/internal/v1/outbox",
+    dependencies=[Depends(require_internal_token)],
+)
 async def list_outbox(
     session: AsyncSession = Depends(get_database_session),
 ) -> dict[str, object]:
