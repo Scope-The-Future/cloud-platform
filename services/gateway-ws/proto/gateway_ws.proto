@@ -22,6 +22,12 @@ message Frame {
     OutboxBatchAck outbox_batch_ack = 9;  // шлюз -> точка: результат приёма batch
     MasterdataBatch masterdata_batch = 10; // шлюз -> точка: обновления для применения
     MasterdataBatchAck masterdata_batch_ack = 11; // точка -> шлюз: результат применения
+    MenuRequest menu_request = 12;               // точка -> шлюз: запрос меню
+    PlaceOnlineOrder place_online_order = 13;    // точка -> шлюз: создание online-заказа
+    GetOrderStatus get_order_status = 14;        // точка -> шлюз: статус заказа
+    BusinessResponse business_response = 15;     // шлюз -> точка: результат запроса
+    OrderEvent order_event = 16;                 // шлюз -> точка: событие заказа
+    OrderEventAck order_event_ack = 17;          // точка -> шлюз: подтверждение
   }
 }
 
@@ -113,6 +119,46 @@ message MasterdataUpdateResult {
 message MasterdataBatchAck {
   string batch_id = 1;
   repeated MasterdataUpdateResult results = 2;
+}
+
+message MenuRequest {
+  string request_id = 1;
+  string point_id = 2;
+}
+
+message PlaceOnlineOrder {
+  string request_id = 1;
+  string guest_id = 2;
+  string idempotency_key = 3;
+  google.protobuf.Struct order = 4;
+}
+
+message GetOrderStatus {
+  string request_id = 1;
+  string order_id = 2;
+  string guest_id = 3;
+}
+
+message BusinessResponse {
+  string request_id = 1;
+  string operation = 2;
+  bool success = 3;
+  string error_code = 4;
+  string message = 5;
+  google.protobuf.Struct payload = 6;
+}
+
+message OrderEvent {
+  string event_id = 1;
+  string event_type = 2;
+  string point_id = 3;
+  google.protobuf.Struct payload = 4;
+}
+
+message OrderEventAck {
+  string event_id = 1;
+  bool accepted = 2;
+  string error_code = 3;
 }
 
 enum ErrorCode {

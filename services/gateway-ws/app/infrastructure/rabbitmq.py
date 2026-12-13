@@ -20,6 +20,7 @@ log = logging.getLogger("fleet-sync.rabbitmq")
 
 MasterdataHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
 GatewayEventHandler = Callable[[gateway_mq_pb2.GatewayEvent], Awaitable[None]]
+OrderEventHandler = Callable[[str, str, str, dict[str, Any]], Awaitable[None]]
 
 
 class RabbitMQ:
@@ -30,6 +31,7 @@ class RabbitMQ:
         self._settings = settings
         self._on_masterdata_handler: MasterdataHandler | None = None
         self._on_gateway_event_handler: GatewayEventHandler | None = None
+        self._on_order_handler: OrderEventHandler | None = None
         self._connection: aio_pika.RobustConnection | None = None
         self._events_exchange: aio_pika.abc.AbstractExchange | None = None
 
@@ -37,9 +39,11 @@ class RabbitMQ:
         self,
         on_masterdata: MasterdataHandler,
         on_gateway_event: GatewayEventHandler,
+        on_order: OrderEventHandler | None = None,
     ) -> None:
         self._on_masterdata_handler = on_masterdata
         self._on_gateway_event_handler = on_gateway_event
+        self._on_order_handler = on_order
 
     @property
     def status(self) -> str:
@@ -119,6 +123,15 @@ class RabbitMQ:
         )
         await masterdata_queue.bind(masterdata_exchange, routing_key="masterdata.#")
         await masterdata_queue.consume(self._on_masterdata)
+
+        orders_exchange = await consume_channel.declare_exchange(
+            "platform.orders", ExchangeType.TOPIC, durable=True
+        )
+        orders_queue = await consume_channel.declare_queue(
+            "gateway-ws.orders", durable=True
+        )
+        await orders_queue.bind(orders_exchange, routing_key="point.order.#")
+        await orders_queue.consume(self._on_order_event)
 
         gateway_exchange = await consume_channel.declare_exchange(
             "gateway.events", ExchangeType.TOPIC, durable=True
@@ -204,6 +217,29 @@ class RabbitMQ:
             await self._on_gateway_event_handler(event)
         except Exception:
             log.exception("Gateway event processing failed; message will be requeued")
+            await message.nack(requeue=True)
+            return
+        await message.ack()
+
+    async def _on_order_event(self, message: aio_pika.IncomingMessage) -> None:
+        if self._on_order_handler is None:
+            await message.nack(requeue=True)
+            return
+        try:
+            payload = json.loads(message.body)
+            if not isinstance(payload, dict):
+                raise TypeError("order event body must be an object")
+            if not message.message_id:
+                raise ValueError("order event message_id is required")
+            point_id = str(payload.pop("point_id"))
+            event_type = message.routing_key.removeprefix("point.")
+            await self._on_order_handler(point_id, message.message_id, event_type, payload)
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+            log.error("Rejecting malformed order event: %s", error)
+            await message.reject(requeue=False)
+            return
+        except Exception:
+            log.exception("Order event delivery failed; message will be requeued")
             await message.nack(requeue=True)
             return
         await message.ack()

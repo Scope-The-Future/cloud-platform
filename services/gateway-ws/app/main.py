@@ -53,6 +53,12 @@ TOKENS: dict[str, str] = json.loads(os.getenv("TOKENS_JSON") or "{}")
 INTERNAL_TOKEN = os.getenv("INTERNAL_TOKEN", "")             # секрет для /internal/* и вызовов в Fleet Sync
 FLEET_SYNC_URL = os.getenv("FLEET_SYNC_URL", "").rstrip("/")
 FLEET_EVENTS_PATH = os.getenv("FLEET_EVENTS_PATH", "/internal/gateway/events")  # запасной HTTP-путь, сверить
+ORDER_SERVICE_URL = os.getenv("ORDER_SERVICE_URL", "http://localhost:8003").rstrip("/")
+MENU_SERVICE_URL = os.getenv("MENU_SERVICE_URL", "http://localhost:8002").rstrip("/")
+MENU_SERVICE_PATH = os.getenv(
+    "MENU_SERVICE_PATH", "/api/v1/points/{point_id}/menu"
+)
+BUSINESS_TIMEOUT_SEC = float(os.getenv("BUSINESS_TIMEOUT_SEC", "10"))
 ALLOWED_NETS = [ipaddress.ip_network(n.strip())
                 for n in os.getenv("ALLOWED_NETS", "").split(",") if n.strip()]
 # ALLOWED_NETS — подсеть VPN, напр. "10.8.0.0/24". Пусто = проверка выключена.
@@ -196,6 +202,24 @@ async def send_masterdata_batch(
     return all_results
 
 
+async def send_order_event(
+    point_id: str,
+    event_id: str,
+    event_type: str,
+    payload: dict,
+) -> None:
+    conn = connections.get(point_id)
+    if conn is None:
+        raise ConnectionError(f"point {point_id} is offline")
+    frame = ws_pb.Frame()
+    event = frame.order_event
+    event.event_id = event_id
+    event.event_type = event_type
+    event.point_id = point_id
+    ParseDict(payload, event.payload)
+    await conn.send(frame)
+
+
 def _masterdata_frame(updates: list[PointUpdate]) -> ws_pb.Frame:
     frame = ws_pb.Frame()
     batch = frame.masterdata_batch
@@ -336,6 +360,104 @@ async def _receive_outbox_batch(conn: Conn, batch: ws_pb.OutboxBatch) -> None:
     await conn.send(frame)
 
 
+def _business_response(
+    request_id: str,
+    operation: str,
+    *,
+    payload: dict | None = None,
+    error_code: str = "",
+    message: str = "",
+) -> ws_pb.Frame:
+    frame = ws_pb.Frame()
+    response = frame.business_response
+    response.request_id = request_id
+    response.operation = operation
+    response.success = not error_code
+    response.error_code = error_code
+    response.message = message
+    if payload is not None:
+        ParseDict(payload, response.payload)
+    return frame
+
+
+async def _business_http(
+    conn: Conn,
+    request_id: str,
+    operation: str,
+    method: str,
+    url: str,
+    *,
+    body: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> None:
+    if http is None:
+        await conn.send(_business_response(request_id, operation, error_code="gateway_not_ready", message="gateway HTTP client is not ready"))
+        return
+    try:
+        response = await http.request(
+            method,
+            url,
+            json=body,
+            headers=headers or {},
+            timeout=BUSINESS_TIMEOUT_SEC,
+        )
+        data = response.json()
+        if response.is_success:
+            await conn.send(_business_response(request_id, operation, payload=data))
+        else:
+            error_code = data.get("error_code", "business_request_failed") if isinstance(data, dict) else "business_request_failed"
+            message = data.get("message", response.reason_phrase) if isinstance(data, dict) else response.reason_phrase
+            await conn.send(_business_response(request_id, operation, error_code=error_code, message=message))
+    except (httpx.HTTPError, ValueError) as error:
+        await conn.send(_business_response(request_id, operation, error_code="business_service_unavailable", message=str(error)))
+
+
+async def _receive_business_request(conn: Conn, frame: ws_pb.Frame) -> None:
+    kind = frame.WhichOneof("body")
+    if kind == "menu_request":
+        request = frame.menu_request
+        if not request.request_id or request.point_id != conn.point_id:
+            await conn.send(_business_response(request.request_id, "get_menu", error_code="invalid_request", message="request_id and matching point_id are required"))
+            return
+        await _business_http(
+            conn, request.request_id, "get_menu", "GET",
+            f"{MENU_SERVICE_URL}{MENU_SERVICE_PATH.format(point_id=request.point_id)}",
+        )
+        return
+    if kind == "place_online_order":
+        request = frame.place_online_order
+        if not request.request_id or not request.idempotency_key or not request.guest_id:
+            await conn.send(_business_response(request.request_id, "place_online_order", error_code="invalid_request", message="request_id, guest_id and idempotency_key are required"))
+            return
+        order = MessageToDict(request.order, preserving_proto_field_name=True) if request.HasField("order") else {}
+        await _business_http(
+            conn, request.request_id, "place_online_order", "POST",
+            f"{ORDER_SERVICE_URL}/internal/v1/business/orders",
+            body=order,
+            headers={
+                "X-Internal-Token": INTERNAL_TOKEN,
+                "X-Guest-Id": request.guest_id,
+                "Idempotency-Key": request.idempotency_key,
+            },
+        )
+        return
+    if kind == "get_order_status":
+        request = frame.get_order_status
+        if not request.request_id or not request.order_id or not request.guest_id:
+            await conn.send(_business_response(request.request_id, "get_order_status", error_code="invalid_request", message="request_id, order_id and guest_id are required"))
+            return
+        await _business_http(
+            conn, request.request_id, "get_order_status", "GET",
+            f"{ORDER_SERVICE_URL}/internal/v1/business/orders/{request.order_id}",
+            headers={
+                "X-Internal-Token": INTERNAL_TOKEN,
+                "X-Guest-Id": request.guest_id,
+            },
+        )
+        return
+    await conn.send(_business_response("", "", error_code="unsupported_business_request", message="unsupported business frame"))
+
+
 # ---------- авторизация ----------
 async def get_token_hash(point_id: str) -> str | None:
     """Load an active point token hash, retaining env hashes for legacy/dev points."""
@@ -462,6 +584,7 @@ async def lifespan(_: FastAPI):
     fleet_mq.set_handlers(
         fleet_service.ingest_masterdata,
         fleet_service.handle_gateway_event,
+        send_order_event,
     )
     app.state.fleet_settings = fleet_settings
     app.state.fleet_rabbitmq = fleet_mq
@@ -585,6 +708,15 @@ async def ws_endpoint(ws: WebSocket):
                     await _receive_outbox_batch(conn, frame.outbox_batch)
                 case "masterdata_batch_ack":
                     _acknowledge_masterdata(conn, frame.masterdata_batch_ack)
+                case "menu_request" | "place_online_order" | "get_order_status":
+                    await _receive_business_request(conn, frame)
+                case "order_event_ack":
+                    log.info(
+                        "point=%s acknowledged order event=%s accepted=%s",
+                        point_id,
+                        frame.order_event_ack.event_id,
+                        frame.order_event_ack.accepted,
+                    )
                 case _:
                     await conn.send(error_frame(ws_pb.ERROR_CODE_BAD_MESSAGE, "неподдерживаемый кадр"))
     except WebSocketDisconnect:
