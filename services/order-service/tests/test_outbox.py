@@ -28,6 +28,6 @@ async def test_paid_outbox_uses_events_exchange(monkeypatch: pytest.MonkeyPatch)
         items=[],
     )
     await service._add_paid_outbox(order)
-    assert captured[0].exchange == "platform.events"
+    assert captured[0].exchange == "platform.orders"
     assert captured[0].routing_key == "point.order.paid"
     assert captured[0].body["event_type"] == "order.paid"

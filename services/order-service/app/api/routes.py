@@ -80,6 +80,32 @@ async def create_order(
     return JSONResponse(status_code=status_code, content=result)
 
 
+@router.post(
+    "/internal/v1/business/orders",
+    dependencies=[Depends(require_internal_token)],
+)
+async def business_create_order(
+    payload: CreateOrderRequest,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    x_guest_id: str | None = Header(default=None, alias="X-Guest-Id"),
+    session: AsyncSession = Depends(get_database_session),
+) -> Any:
+    if not idempotency_key or len(idempotency_key) > 128:
+        raise ApiError(400, "invalid_body", "A valid Idempotency-Key is required")
+    if not x_guest_id:
+        raise ApiError(400, "invalid_body", "X-Guest-Id is required")
+    request_hash = hashlib.sha256(
+        payload.model_dump_json().encode("utf-8")
+    ).hexdigest()
+    result, status_code = await OrderService(session).create_order(
+        x_guest_id,
+        idempotency_key,
+        payload,
+        request_hash,
+    )
+    return JSONResponse(status_code=status_code, content=result)
+
+
 @router.post("/api/v1/orders/{order_id}/pay")
 async def start_payment(
     order_id: UUID,
@@ -100,6 +126,20 @@ async def get_order(
 ) -> dict[str, object]:
     guest_id = guest_id_from_headers(authorization, x_guest_id)
     return await OrderService(session).get_order(order_id, guest_id)
+
+
+@router.get(
+    "/internal/v1/business/orders/{order_id}",
+    dependencies=[Depends(require_internal_token)],
+)
+async def business_get_order(
+    order_id: UUID,
+    x_guest_id: str | None = Header(default=None, alias="X-Guest-Id"),
+    session: AsyncSession = Depends(get_database_session),
+) -> dict[str, object]:
+    if not x_guest_id:
+        raise ApiError(400, "invalid_body", "X-Guest-Id is required")
+    return await OrderService(session).get_order(order_id, x_guest_id)
 
 
 @router.get("/api/v1/orders")

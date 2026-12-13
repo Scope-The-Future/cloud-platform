@@ -683,7 +683,7 @@ class OrderService:
         await self._repository.add_outbox(
             OrderOutbox(
                 order_id=order.id,
-                exchange="platform.events",
+                exchange="platform.orders",
                 routing_key="point.order.paid",
                 message_id=str(order.id),
                 body=body,
