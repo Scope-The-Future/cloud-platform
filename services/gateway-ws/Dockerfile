@@ -14,4 +14,4 @@ RUN useradd -r app
 USER app
 EXPOSE 8080
 # один воркер: реестр соединений в памяти; кадры > 64 КБ не нужны
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8080 --workers 1 --ws-max-size 65536"]
+CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8080 --workers 1 --ws-max-size 65536 --proxy-headers --forwarded-allow-ips=${FORWARDED_ALLOW_IPS:-172.31.250.0/24}"]

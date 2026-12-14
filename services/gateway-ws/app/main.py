@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from ipaddress import ip_address
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import httpx
@@ -40,6 +41,12 @@ from .db.database import dispose_database, engine, session_factory
 from .db.models import PointUpdate
 from .infrastructure.rabbitmq import RabbitMQ
 from .infrastructure.repositories import PointRepository
+from .infrastructure.menu_images import (
+    ImageUploadConfig,
+    ImageUploadManager,
+    UploadError,
+    UploadSession,
+)
 from .mq import Mq
 
 # ---------- конфигурация ----------
@@ -59,6 +66,7 @@ MENU_SERVICE_PATH = os.getenv(
     "MENU_SERVICE_PATH", "/api/v1/points/{point_id}/menu"
 )
 BUSINESS_TIMEOUT_SEC = float(os.getenv("BUSINESS_TIMEOUT_SEC", "10"))
+IMAGE_UPLOAD_TIMEOUT_SEC = float(os.getenv("IMAGE_UPLOAD_TIMEOUT_SEC", "60"))
 ALLOWED_NETS = [ipaddress.ip_network(n.strip())
                 for n in os.getenv("ALLOWED_NETS", "").split(",") if n.strip()]
 # ALLOWED_NETS — подсеть VPN, напр. "10.8.0.0/24". Пусто = проверка выключена.
@@ -76,6 +84,7 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
 log = logging.getLogger("gateway-ws")
 
 http: httpx.AsyncClient | None = None
+image_uploads: ImageUploadManager | None = None
 
 
 # ---------- кадры Protobuf ----------
@@ -149,6 +158,7 @@ class Conn:
     token: str
     last_seen: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # один send за раз
+    connection_id: str = field(default_factory=lambda: uuid4().hex)
     pending_masterdata_acks: dict[
         str, asyncio.Future[ws_pb.MasterdataBatchAck]
     ] = field(default_factory=dict)
@@ -470,6 +480,160 @@ async def _receive_business_request(conn: Conn, frame: ws_pb.Frame) -> None:
     await conn.send(_business_response("", "", error_code="unsupported_business_request", message="unsupported business frame"))
 
 
+# ---------- загрузка фото блюда через WebSocket ----------
+
+def _image_result_frame(
+    *,
+    request_id: str,
+    success: bool,
+    dish_id: str = "",
+    image_key: str = "",
+    error_code: str = "",
+    message: str = "",
+    payload: dict | None = None,
+) -> "ws_pb.Frame":
+    frame = ws_pb.Frame()
+    result = frame.dish_image_upload_result
+    result.request_id = request_id
+    result.dish_id = dish_id
+    result.image_key = image_key
+    result.success = success
+    result.error_code = error_code
+    result.message = message
+    if payload:
+        result.asset_id = str(payload.get("assetId") or "")
+        result.size_bytes = int(payload.get("sizeBytes") or 0)
+        result.content_type = str(payload.get("contentType") or "")
+        result.sha256 = str(payload.get("sha256") or "")
+        result.image_url = str(payload.get("imageUrl") or "")
+    return frame
+
+
+async def _forward_image_upload(point_id: str, session: UploadSession) -> dict:
+    """Send the completed temp file to restaurant-menu-service as a raw PUT."""
+    if http is None:
+        raise UploadError("gateway_not_ready", "gateway HTTP client is not ready")
+
+    url = (
+        f"{MENU_SERVICE_URL}/internal/v1/points/{quote(point_id, safe='')}"
+        f"/images/{quote(session.image_key, safe='')}"
+    )
+    headers = {
+        "X-Internal-Token": INTERNAL_TOKEN,
+        "X-Dish-Id": session.dish_id,
+        "Content-Type": session.content_type,
+    }
+    if session.expected_sha256:
+        headers["X-Content-SHA256"] = session.expected_sha256
+
+    try:
+        with open(session.path, "rb") as body:
+            response = await http.put(
+                url,
+                content=body,
+                headers=headers,
+                timeout=IMAGE_UPLOAD_TIMEOUT_SEC,
+            )
+    except httpx.HTTPError as error:
+        raise UploadError("storage_unavailable", f"menu service is unavailable: {error}") from error
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    if not response.is_success:
+        code = data.get("error_code") if isinstance(data, dict) else None
+        message = data.get("message") if isinstance(data, dict) else None
+        raise UploadError(code or "storage_unavailable", message or response.reason_phrase)
+    if not isinstance(data, dict):
+        raise UploadError("storage_unavailable", "menu service returned an unexpected body")
+    return data
+
+
+async def _receive_image_upload(conn: Conn, frame: "ws_pb.Frame") -> None:
+    if image_uploads is None:
+        await conn.send(
+            _image_result_frame(
+                request_id="",
+                success=False,
+                error_code="gateway_not_ready",
+                message="image upload is not initialized",
+            )
+        )
+        return
+
+    kind = frame.WhichOneof("body")
+    if kind == "dish_image_upload_start":
+        message = frame.dish_image_upload_start
+        try:
+            await image_uploads.start(
+                conn.point_id,
+                request_id=message.request_id,
+                dish_id=message.dish_id,
+                image_key=message.image_key,
+                content_type=message.content_type,
+                total_size=message.total_size,
+                sha256=message.sha256,
+                owner=conn.connection_id,
+            )
+        except UploadError as error:
+            await conn.send(
+                _image_result_frame(
+                    request_id=message.request_id,
+                    success=False,
+                    dish_id=message.dish_id,
+                    image_key=message.image_key,
+                    error_code=error.error_code,
+                    message=error.message,
+                )
+            )
+        return
+
+    if kind == "dish_image_chunk":
+        message = frame.dish_image_chunk
+        try:
+            await image_uploads.chunk(
+                conn.point_id,
+                request_id=message.request_id,
+                index=message.index,
+                data=message.data,
+            )
+        except UploadError as error:
+            await conn.send(
+                _image_result_frame(
+                    request_id=message.request_id,
+                    success=False,
+                    error_code=error.error_code,
+                    message=error.message,
+                )
+            )
+        return
+
+    if kind == "dish_image_upload_complete":
+        message = frame.dish_image_upload_complete
+        try:
+            payload = await image_uploads.complete(
+                conn.point_id, request_id=message.request_id
+            )
+        except UploadError as error:
+            await conn.send(
+                _image_result_frame(
+                    request_id=message.request_id,
+                    success=False,
+                    error_code=error.error_code,
+                    message=error.message,
+                )
+            )
+            return
+        await conn.send(
+            _image_result_frame(
+                request_id=message.request_id,
+                success=True,
+                payload=payload,
+            )
+        )
+
+
 # ---------- авторизация ----------
 async def get_token_hash(point_id: str) -> str | None:
     """Load an active point token hash, retaining env hashes for legacy/dev points."""
@@ -575,7 +739,7 @@ async def heartbeat() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global http
+    global http, image_uploads
     if not DEV_MODE and not INTERNAL_TOKEN:
         raise RuntimeError("INTERNAL_TOKEN обязателен, если DEV_MODE выключен")
     if not DEV_MODE and not ALLOWED_NETS:
@@ -583,6 +747,7 @@ async def lifespan(_: FastAPI):
     fleet_settings = Settings.from_env()
     fleet_settings.validate()
     http = httpx.AsyncClient(timeout=3.0)
+    image_uploads = ImageUploadManager(ImageUploadConfig.from_env(), _forward_image_upload)
     mq_task = asyncio.create_task(mq.run()) if mq.enabled else None
     hb_task = asyncio.create_task(heartbeat())
     fleet_mq = RabbitMQ(fleet_settings)
@@ -722,6 +887,8 @@ async def ws_endpoint(ws: WebSocket):
                     _acknowledge_masterdata(conn, frame.masterdata_batch_ack)
                 case "menu_request" | "place_online_order" | "get_order_status":
                     await _receive_business_request(conn, frame)
+                case "dish_image_upload_start" | "dish_image_chunk" | "dish_image_upload_complete":
+                    await _receive_image_upload(conn, frame)
                 case "order_event_ack":
                     log.info(
                         "point=%s acknowledged order event=%s accepted=%s",
@@ -745,6 +912,10 @@ async def ws_endpoint(ws: WebSocket):
         for pending in conn.pending_masterdata_acks.values():
             if not pending.done():
                 pending.set_exception(ConnectionError("point WebSocket disconnected"))
+        if image_uploads is not None:
+            removed = image_uploads.discard_all(point_id, owner=conn.connection_id)
+            if removed:
+                log.info("point=%s discarded %d unfinished image upload(s)", point_id, removed)
 
 
 # ---------- внутренний API (для Fleet Sync; JSON — запасной путь, основной — RabbitMQ) ----------
