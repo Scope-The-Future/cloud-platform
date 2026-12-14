@@ -34,6 +34,7 @@ class RabbitMQ:
         self._on_order_handler: OrderEventHandler | None = None
         self._connection: aio_pika.RobustConnection | None = None
         self._events_exchange: aio_pika.abc.AbstractExchange | None = None
+        self._order_retry_exchange: aio_pika.abc.AbstractExchange | None = None
 
     def set_handlers(
         self,
@@ -127,6 +128,19 @@ class RabbitMQ:
         orders_exchange = await consume_channel.declare_exchange(
             "platform.orders", ExchangeType.TOPIC, durable=True
         )
+        self._order_retry_exchange = await consume_channel.declare_exchange(
+            "platform.orders.retry", ExchangeType.TOPIC, durable=True
+        )
+        await consume_channel.declare_queue(
+            "gateway-ws.orders.retry",
+            durable=True,
+            arguments={
+                "x-message-ttl": 5000,
+                "x-dead-letter-exchange": "platform.orders",
+            },
+        )
+        retry_queue = await consume_channel.get_queue("gateway-ws.orders.retry")
+        await retry_queue.bind(self._order_retry_exchange, routing_key="#")
         orders_queue = await consume_channel.declare_queue(
             "gateway-ws.orders", durable=True
         )
@@ -231,10 +245,16 @@ class RabbitMQ:
                 raise TypeError("order event body must be an object")
             if not message.message_id:
                 raise ValueError("order event message_id is required")
-            point_id = str(payload.pop("point_id"))
+            point_id = str(payload.get("point_id", ""))
+            if not point_id:
+                raise ValueError("order event point_id is required")
             event_type = message.routing_key.removeprefix("point.")
             await self._on_order_handler(point_id, message.message_id, event_type, payload)
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        except ConnectionError:
+            await self._retry_order_event(message)
+            await message.ack()
+            return
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as error:
             log.error("Rejecting malformed order event: %s", error)
             await message.reject(requeue=False)
             return
@@ -243,3 +263,18 @@ class RabbitMQ:
             await message.nack(requeue=True)
             return
         await message.ack()
+
+    async def _retry_order_event(self, message: aio_pika.IncomingMessage) -> None:
+        exchange = self._order_retry_exchange
+        if exchange is None:
+            raise BrokerUnavailable("RabbitMQ order retry exchange is not ready")
+        await exchange.publish(
+            Message(
+                body=message.body,
+                content_type=message.content_type or "application/json",
+                message_id=message.message_id,
+                headers=dict(message.headers or {}),
+                delivery_mode=DeliveryMode.PERSISTENT,
+            ),
+            routing_key=message.routing_key,
+        )

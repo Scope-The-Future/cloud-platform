@@ -422,6 +422,7 @@ async def _receive_business_request(conn: Conn, frame: ws_pb.Frame) -> None:
         await _business_http(
             conn, request.request_id, "get_menu", "GET",
             f"{MENU_SERVICE_URL}{MENU_SERVICE_PATH.format(point_id=request.point_id)}",
+            headers={"X-Internal-Token": INTERNAL_TOKEN},
         )
         return
     if kind == "place_online_order":
