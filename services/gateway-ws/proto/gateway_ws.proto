@@ -28,6 +28,10 @@ message Frame {
     BusinessResponse business_response = 15;     // шлюз -> точка: результат запроса
     OrderEvent order_event = 16;                 // шлюз -> точка: событие заказа
     OrderEventAck order_event_ack = 17;          // точка -> шлюз: подтверждение
+    DishImageUploadStart dish_image_upload_start = 18;       // точка -> шлюз: начало загрузки фото
+    DishImageChunk dish_image_chunk = 19;                    // точка -> шлюз: фрагмент фото
+    DishImageUploadComplete dish_image_upload_complete = 20; // точка -> шлюз: конец загрузки
+    DishImageUploadResult dish_image_upload_result = 21;     // шлюз -> точка: результат
   }
 }
 
@@ -160,6 +164,42 @@ message OrderEventAck {
   string event_id = 1;
   bool accepted = 2;
   string error_code = 3;
+}
+
+// Загрузка фото блюда из точки напрямую через WebSocket.
+// Кадр ограничен 64 KiB, поэтому файл передаётся фрагментами:
+// Start -> Chunk(0..N) -> Complete -> Result.
+message DishImageUploadStart {
+  string request_id = 1;        // UUID загрузки, уникален в рамках соединения
+  string dish_id = 2;           // UUID блюда
+  string image_key = 3;         // внешний ключ точки, напр. "Точка1_Борщ"
+  string content_type = 4;      // image/jpeg | image/png | image/webp
+  uint32 total_size = 5;        // полный размер файла в байтах
+  string sha256 = 6;            // hex, необязательно; если задан — проверяется
+}
+
+message DishImageChunk {
+  string request_id = 1;
+  uint32 index = 2;             // строго по порядку, начиная с 0
+  bytes data = 3;               // не более 48 KiB
+}
+
+message DishImageUploadComplete {
+  string request_id = 1;
+}
+
+message DishImageUploadResult {
+  string request_id = 1;
+  string dish_id = 2;
+  string image_key = 3;
+  bool success = 4;
+  string error_code = 5;
+  string message = 6;
+  string asset_id = 7;
+  uint32 size_bytes = 8;
+  string content_type = 9;
+  string sha256 = 10;
+  string image_url = 11;        // presigned GET, если удалось получить
 }
 
 enum ErrorCode {
