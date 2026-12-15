@@ -124,6 +124,8 @@ async def test_payment_webhook_marks_order_paid(monkeypatch: pytest.MonkeyPatch)
         updated_at=None,
         created_at=now(),
         point_id="point-1",
+        table_number=None,
+        covers=None,
         items=[],
     )
 

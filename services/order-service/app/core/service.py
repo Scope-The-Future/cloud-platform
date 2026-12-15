@@ -33,6 +33,15 @@ MENU_SERVICE_URL = os.getenv(
     "http://localhost:8002",
 ).rstrip("/")
 PAYMENT_SERVICE_URL = os.getenv("PAYMENT_SERVICE_URL", "").rstrip("/")
+INTERNAL_TOKEN = os.getenv("INTERNAL_TOKEN", "")
+
+# The point application still uses its local status names. Cloud keeps a
+# smaller canonical set, so point events are translated before the rank check.
+POINT_STATUS_ALIASES: dict[str, str] = {
+    "accepted": "sent_to_kitchen",
+    "new_order": "sent_to_kitchen",
+}
+POINT_PAYMENT_STATUSES = frozenset({"paid"})
 
 DEV_MENU: dict[str, dict[str, Any]] = {
     "dish-1": {
@@ -79,6 +88,9 @@ def serialize_order(order: OnlineOrder) -> dict[str, Any]:
                 "dish_id": item.dish_id,
                 "quantity": item.quantity,
                 "unit_price": money(item.unit_price),
+                "course": item.course,
+                "seat": item.seat,
+                "notes": item.notes,
                 "modifiers": [
                     {
                         "option_id": str(modifier.option_id),
@@ -95,6 +107,8 @@ def serialize_order(order: OnlineOrder) -> dict[str, Any]:
         "point_id": order.point_id,
         "status": order.status,
         "payment_status": order.payment_status,
+        "table_number": order.table_number,
+        "covers": order.covers,
         "currency": order.currency,
         "total": money(order.total),
         "pay_deadline": iso(order.pay_deadline),
@@ -220,6 +234,9 @@ class OrderService:
                     quantity=requested.quantity,
                     unit_price=base_price,
                     line_total=line_total,
+                    course=requested.course,
+                    seat=requested.seat,
+                    notes=requested.notes,
                     modifiers=modifiers,
                 )
             )
@@ -247,6 +264,8 @@ class OrderService:
             point_id=payload.point_id,
             status="new",
             payment_status="pending",
+            table_number=payload.table_number,
+            covers=payload.covers,
             total=total,
             currency="RUB",
             idempotency_key=idempotency_key,
@@ -282,9 +301,16 @@ class OrderService:
         self,
         order_id: UUID,
         guest_id: str,
+        point_id: str | None = None,
     ) -> dict[str, Any]:
         order = await self._repository.get(order_id)
         self._require_guest(order, guest_id)
+        if point_id is not None and order.point_id != point_id:
+            raise ApiError(
+                403,
+                "forbidden",
+                "Order belongs to another point",
+            )
         return serialize_order(order)
 
     async def list_orders(
@@ -529,7 +555,17 @@ class OrderService:
                 "cancelled": 6,
                 "closed_cancelled": 7,
             }
-            next_status = str(payload["status"])
+            reported_status = str(payload["status"])
+            if reported_status in POINT_PAYMENT_STATUSES:
+                if order.payment_status != "paid":
+                    order.payment_status = "paid"
+                    order.updated_at = now()
+                    await self._repository.add_history(order, "point", event_id)
+                return
+            next_status = POINT_STATUS_ALIASES.get(
+                reported_status,
+                reported_status,
+            )
             if next_status not in rank:
                 return
             if rank[next_status] <= rank.get(order.status, -1):
@@ -607,6 +643,11 @@ class OrderService:
             async with httpx.AsyncClient() as client:
                 response = await client.get(
                     f"{MENU_SERVICE_URL}/api/v1/points/{point_id}/menu",
+                    headers=(
+                        {"X-Internal-Token": INTERNAL_TOKEN}
+                        if INTERNAL_TOKEN
+                        else {}
+                    ),
                     timeout=5,
                 )
                 if response.status_code == 404:
@@ -663,11 +704,16 @@ class OrderService:
                 "created_at": iso(order.created_at),
                 "total": money(order.total),
                 "payment_status": order.payment_status,
+                "table_number": order.table_number,
+                "covers": order.covers,
                 "items": [
                     {
                         "dish_id": item.dish_id,
                         "quantity": item.quantity,
                         "unit_price": money(item.unit_price),
+                        "course": item.course,
+                        "seat": item.seat,
+                        "notes": item.notes,
                         "modifiers": [
                             {
                                 "option_id": str(modifier.option_id),

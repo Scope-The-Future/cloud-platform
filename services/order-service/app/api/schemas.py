@@ -9,6 +9,9 @@ class OrderItemRequest(BaseModel):
     dish_id: str = Field(min_length=1, max_length=128)
     quantity: int = Field(gt=0, le=1000)
     modifier_option_ids: list[str] = Field(default_factory=list, max_length=20)
+    course: int | None = Field(default=None, ge=1, le=20)
+    seat: int | None = Field(default=None, ge=1, le=1000)
+    notes: str | None = Field(default=None, max_length=1000)
 
     @field_validator("modifier_option_ids")
     @classmethod
@@ -23,6 +26,8 @@ class OrderItemRequest(BaseModel):
 
 class CreateOrderRequest(BaseModel):
     point_id: str = Field(min_length=1, max_length=128)
+    table_number: str | None = Field(default=None, max_length=64)
+    covers: int | None = Field(default=None, ge=1, le=1000)
     items: list[OrderItemRequest] = Field(min_length=1, max_length=100)
 
 

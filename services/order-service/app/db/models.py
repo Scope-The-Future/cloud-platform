@@ -35,6 +35,8 @@ class OnlineOrder(Base):
     point_id: Mapped[str] = mapped_column(String(128), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     payment_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    table_number: Mapped[str | None] = mapped_column(String(64))
+    covers: Mapped[int | None] = mapped_column(Integer)
     total: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False, default="RUB")
     cancel_reason: Mapped[str | None] = mapped_column(String(24))
@@ -90,6 +92,9 @@ class OnlineOrderItem(Base):
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     unit_price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     line_total: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    course: Mapped[int | None] = mapped_column(Integer)
+    seat: Mapped[int | None] = mapped_column(Integer)
+    notes: Mapped[str | None] = mapped_column(Text)
 
     order: Mapped[OnlineOrder] = relationship(back_populates="items")
     modifiers: Mapped[list["OnlineOrderItemModifier"]] = relationship(

@@ -12,13 +12,16 @@ from sqlalchemy.exc import SQLAlchemyError
 from .api.routes import router
 from .core.errors import ApiError
 from .db.database import dispose_database, engine
+from .infrastructure.point_events_consumer import start_consumer, stop_consumer
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    await start_consumer()
     try:
         yield
     finally:
+        await stop_consumer()
         await dispose_database()
 
 

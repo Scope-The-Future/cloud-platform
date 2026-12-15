@@ -102,11 +102,16 @@ async def business_create_order(
         raise ApiError(400, "invalid_body", "Idempotency-Key is too long")
     internal_payload = CreateOrderRequest(
         point_id=payload.point_id,
+        table_number=payload.table_number,
+        covers=payload.covers,
         items=[
             {
                 "dish_id": item.menu_item_id,
                 "quantity": item.qty,
                 "modifier_option_ids": [],
+                "course": item.course,
+                "seat": item.seat,
+                "notes": item.notes,
             }
             for item in payload.items
         ],
@@ -152,11 +157,18 @@ async def get_order(
 async def business_get_order(
     order_id: UUID,
     x_guest_id: str | None = Header(default=None, alias="X-Guest-Id"),
+    x_point_id: str | None = Header(default=None, alias="X-Point-Id"),
     session: AsyncSession = Depends(get_database_session),
 ) -> dict[str, object]:
     if not x_guest_id:
         raise ApiError(400, "invalid_body", "X-Guest-Id is required")
-    return await OrderService(session).get_order(order_id, x_guest_id)
+    if not x_point_id:
+        raise ApiError(400, "invalid_body", "X-Point-Id is required")
+    return await OrderService(session).get_order(
+        order_id,
+        x_guest_id,
+        point_id=x_point_id,
+    )
 
 
 @router.get("/api/v1/orders")

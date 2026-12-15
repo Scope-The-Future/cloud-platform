@@ -25,6 +25,8 @@ async def test_paid_outbox_uses_events_exchange(monkeypatch: pytest.MonkeyPatch)
         created_at=None,
         total=Decimal("100.00"),
         payment_status="paid",
+        table_number="12",
+        covers=2,
         items=[],
     )
     await service._add_paid_outbox(order)
