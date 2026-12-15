@@ -31,7 +31,8 @@ message Frame {
     DishImageUploadStart dish_image_upload_start = 18;       // точка -> шлюз: начало загрузки фото
     DishImageChunk dish_image_chunk = 19;                    // точка -> шлюз: фрагмент фото
     DishImageUploadComplete dish_image_upload_complete = 20; // точка -> шлюз: конец загрузки
-    DishImageUploadResult dish_image_upload_result = 21;     // шлюз -> точка: результат
+    DishImageUploadResult dish_image_upload_result = 21;
+    MenuSnapshot menu_snapshot = 22;     // точка -> шлюз: снимок меню
   }
 }
 
@@ -142,6 +143,15 @@ message GetOrderStatus {
   string request_id = 1;
   string order_id = 2;
   string guest_id = 3;
+}
+
+// Full menu snapshot pushed by the point. The payload matches the local
+// application contract: {accepts_online_orders: bool, items: [...]}.
+message MenuSnapshot {
+  string request_id = 1;
+  string point_id = 2;
+  uint64 version = 3;
+  google.protobuf.Struct payload = 4;
 }
 
 message BusinessResponse {

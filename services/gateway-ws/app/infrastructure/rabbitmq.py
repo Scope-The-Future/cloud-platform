@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
@@ -20,7 +21,8 @@ log = logging.getLogger("fleet-sync.rabbitmq")
 
 MasterdataHandler = Callable[[str, dict[str, Any]], Awaitable[None]]
 GatewayEventHandler = Callable[[gateway_mq_pb2.GatewayEvent], Awaitable[None]]
-OrderEventHandler = Callable[[str, str, str, dict[str, Any]], Awaitable[None]]
+OrderEventHandler = Callable[[str, str, str, dict[str, Any]], Awaitable[bool]]
+ORDER_EVENT_MAX_ATTEMPTS = int(os.getenv("ORDER_EVENT_MAX_ATTEMPTS", "20"))
 
 
 class RabbitMQ:
@@ -35,6 +37,9 @@ class RabbitMQ:
         self._connection: aio_pika.RobustConnection | None = None
         self._events_exchange: aio_pika.abc.AbstractExchange | None = None
         self._order_retry_exchange: aio_pika.abc.AbstractExchange | None = None
+        self._dead_exchange: aio_pika.abc.AbstractExchange | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._point_locks: dict[str, asyncio.Lock] = {}
 
     def set_handlers(
         self,
@@ -70,6 +75,14 @@ class RabbitMQ:
 
     async def close(self) -> None:
         self._events_exchange = None
+        self._order_retry_exchange = None
+        self._dead_exchange = None
+        tasks = list(self._tasks)
+        self._tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         connection = self._connection
         self._connection = None
         if connection is not None:
@@ -104,6 +117,12 @@ class RabbitMQ:
         self._events_exchange = await publish_channel.declare_exchange(
             "platform.events", ExchangeType.TOPIC, durable=True
         )
+        self._order_retry_exchange = await publish_channel.declare_exchange(
+            "platform.orders.retry", ExchangeType.TOPIC, durable=True
+        )
+        self._dead_exchange = await publish_channel.declare_exchange(
+            "platform.dead", ExchangeType.TOPIC, durable=True
+        )
 
         consume_channel = await self._connection.channel()
         await consume_channel.set_qos(prefetch_count=50)
@@ -128,7 +147,7 @@ class RabbitMQ:
         orders_exchange = await consume_channel.declare_exchange(
             "platform.orders", ExchangeType.TOPIC, durable=True
         )
-        self._order_retry_exchange = await consume_channel.declare_exchange(
+        await consume_channel.declare_exchange(
             "platform.orders.retry", ExchangeType.TOPIC, durable=True
         )
         await consume_channel.declare_queue(
@@ -236,6 +255,40 @@ class RabbitMQ:
         await message.ack()
 
     async def _on_order_event(self, message: aio_pika.IncomingMessage) -> None:
+        # A point that is online but does not acknowledge holds the delivery
+        # for up to ORDER_EVENT_ACK_TIMEOUT_SEC. Process messages concurrently
+        # so one slow point cannot stall the shared queue.
+        task = asyncio.create_task(self._process_order_event(message))
+        self._tasks.add(task)
+
+        def _done(finished: asyncio.Task[None]) -> None:
+            self._tasks.discard(finished)
+            if finished.cancelled():
+                return
+            error = finished.exception()
+            if error is not None:
+                log.error(
+                    "Order event task failed message=%s",
+                    message.message_id,
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+
+        task.add_done_callback(_done)
+
+    async def _process_order_event(self, message: aio_pika.IncomingMessage) -> None:
+        try:
+            body = json.loads(message.body)
+            point_id = str(body.get("point_id", "")) if isinstance(body, dict) else ""
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            point_id = ""
+        if point_id:
+            lock = self._point_locks.setdefault(point_id, asyncio.Lock())
+            async with lock:
+                await self._deliver_order_event(message)
+            return
+        await self._deliver_order_event(message)
+
+    async def _deliver_order_event(self, message: aio_pika.IncomingMessage) -> None:
         if self._on_order_handler is None:
             await message.nack(requeue=True)
             return
@@ -249,32 +302,99 @@ class RabbitMQ:
             if not point_id:
                 raise ValueError("order event point_id is required")
             event_type = message.routing_key.removeprefix("point.")
-            await self._on_order_handler(point_id, message.message_id, event_type, payload)
+            delivered = await self._on_order_handler(
+                point_id,
+                message.message_id,
+                event_type,
+                payload,
+            )
         except ConnectionError:
-            await self._retry_order_event(message)
+            try:
+                await self._retry_order_event(message)
+            except Exception:
+                log.exception(
+                    "Failed to schedule offline order event retry for %s",
+                    message.message_id,
+                )
+                await message.nack(requeue=True)
+                return
             await message.ack()
             return
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as error:
             log.error("Rejecting malformed order event: %s", error)
-            await message.reject(requeue=False)
+            try:
+                await self._publish_dead(message, "malformed order event")
+            except Exception:
+                log.exception(
+                    "Failed to dead-letter malformed order event %s",
+                    message.message_id,
+                )
+                await message.nack(requeue=True)
+                return
+            await message.ack()
             return
         except Exception:
             log.exception("Order event delivery failed; message will be requeued")
             await message.nack(requeue=True)
             return
+
+        if not delivered:
+            try:
+                await self._retry_order_event(message)
+            except Exception:
+                # The message stays unacknowledged, so the broker redelivers
+                # it after the channel is restored.
+                log.exception(
+                    "Failed to schedule order event retry for %s",
+                    message.message_id,
+                )
+                await message.nack(requeue=True)
+                return
         await message.ack()
 
     async def _retry_order_event(self, message: aio_pika.IncomingMessage) -> None:
         exchange = self._order_retry_exchange
         if exchange is None:
             raise BrokerUnavailable("RabbitMQ order retry exchange is not ready")
+        headers = dict(message.headers or {})
+        attempts = int(headers.get("x-order-attempt", 0)) + 1
+        if attempts > ORDER_EVENT_MAX_ATTEMPTS:
+            log.error(
+                "order event %s exceeded %d delivery attempts",
+                message.message_id,
+                ORDER_EVENT_MAX_ATTEMPTS,
+            )
+            await self._publish_dead(message, "delivery attempts exhausted")
+            return
         await exchange.publish(
             Message(
                 body=message.body,
                 content_type=message.content_type or "application/json",
                 message_id=message.message_id,
-                headers=dict(message.headers or {}),
+                headers={**headers, "x-order-attempt": attempts},
                 delivery_mode=DeliveryMode.PERSISTENT,
             ),
             routing_key=message.routing_key,
+        )
+
+    async def _publish_dead(
+        self,
+        message: aio_pika.IncomingMessage,
+        reason: str,
+    ) -> None:
+        exchange = self._dead_exchange
+        if exchange is None:
+            raise BrokerUnavailable("RabbitMQ dead-letter exchange is not ready")
+        await exchange.publish(
+            Message(
+                body=message.body,
+                content_type=message.content_type or "application/json",
+                message_id=message.message_id,
+                headers={
+                    **dict(message.headers or {}),
+                    "x-dead-reason": reason,
+                },
+                delivery_mode=DeliveryMode.PERSISTENT,
+            ),
+            routing_key=message.routing_key or "order-event.failed",
         )

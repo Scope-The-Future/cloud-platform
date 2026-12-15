@@ -67,6 +67,9 @@ MENU_SERVICE_PATH = os.getenv(
 )
 BUSINESS_TIMEOUT_SEC = float(os.getenv("BUSINESS_TIMEOUT_SEC", "10"))
 IMAGE_UPLOAD_TIMEOUT_SEC = float(os.getenv("IMAGE_UPLOAD_TIMEOUT_SEC", "60"))
+ORDER_EVENT_ACK_TIMEOUT_SEC = float(
+    os.getenv("ORDER_EVENT_ACK_TIMEOUT_SEC", "10")
+)
 ALLOWED_NETS = [ipaddress.ip_network(n.strip())
                 for n in os.getenv("ALLOWED_NETS", "").split(",") if n.strip()]
 # ALLOWED_NETS — подсеть VPN, напр. "10.8.0.0/24". Пусто = проверка выключена.
@@ -162,6 +165,9 @@ class Conn:
     pending_masterdata_acks: dict[
         str, asyncio.Future[ws_pb.MasterdataBatchAck]
     ] = field(default_factory=dict)
+    pending_order_acks: dict[str, asyncio.Future[bool]] = field(
+        default_factory=dict
+    )
 
     async def send(self, frame: "ws_pb.Frame") -> None:
         payload = frame.SerializeToString()
@@ -217,17 +223,41 @@ async def send_order_event(
     event_id: str,
     event_type: str,
     payload: dict,
-) -> None:
+) -> bool:
+    """Send an order event and wait for the point's acknowledgement.
+
+    The broker message must not be acknowledged before the point applies the
+    event. ``False`` means the point rejected it or did not answer in time, so
+    the caller can schedule a retry.
+    """
     conn = connections.get(point_id)
     if conn is None:
         raise ConnectionError(f"point {point_id} is offline")
+
     frame = ws_pb.Frame()
     event = frame.order_event
     event.event_id = event_id
     event.event_type = event_type
     event.point_id = point_id
     ParseDict(payload, event.payload)
-    await conn.send(frame)
+
+    future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    conn.pending_order_acks[event_id] = future
+    try:
+        await conn.send(frame)
+        return await asyncio.wait_for(
+            future,
+            timeout=ORDER_EVENT_ACK_TIMEOUT_SEC,
+        )
+    except asyncio.TimeoutError:
+        log.warning(
+            "point=%s order event=%s acknowledgement timed out",
+            point_id,
+            event_id,
+        )
+        return False
+    finally:
+        conn.pending_order_acks.pop(event_id, None)
 
 
 def _masterdata_frame(updates: list[PointUpdate]) -> ws_pb.Frame:
@@ -474,10 +504,45 @@ async def _receive_business_request(conn: Conn, frame: ws_pb.Frame) -> None:
             headers={
                 "X-Internal-Token": INTERNAL_TOKEN,
                 "X-Guest-Id": request.guest_id,
+                "X-Point-Id": conn.point_id,
             },
         )
         return
     await conn.send(_business_response("", "", error_code="unsupported_business_request", message="unsupported business frame"))
+
+
+async def _receive_menu_snapshot(conn: Conn, frame: ws_pb.Frame) -> None:
+    request = frame.menu_snapshot
+    if not request.request_id or request.point_id != conn.point_id:
+        await conn.send(_business_response(
+            request.request_id,
+            "menu_snapshot",
+            error_code="invalid_request",
+            message="request_id and matching point_id are required",
+        ))
+        return
+    payload = (
+        MessageToDict(request.payload, preserving_proto_field_name=True)
+        if request.HasField("payload")
+        else {}
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        await conn.send(_business_response(
+            request.request_id,
+            "menu_snapshot",
+            error_code="invalid_body",
+            message="payload.items must be a list",
+        ))
+        return
+    await _business_http(
+        conn,
+        request.request_id,
+        "menu_snapshot",
+        "PUT",
+        f"{MENU_SERVICE_URL}/internal/v1/points/{quote(conn.point_id, safe='')}/menu",
+        body={"version": int(request.version), "payload": payload},
+        headers={"X-Internal-Token": INTERNAL_TOKEN},
+    )
 
 
 # ---------- загрузка фото блюда через WebSocket ----------
@@ -887,15 +952,29 @@ async def ws_endpoint(ws: WebSocket):
                     _acknowledge_masterdata(conn, frame.masterdata_batch_ack)
                 case "menu_request" | "place_online_order" | "get_order_status":
                     await _receive_business_request(conn, frame)
+                case "menu_snapshot":
+                    await _receive_menu_snapshot(conn, frame)
                 case "dish_image_upload_start" | "dish_image_chunk" | "dish_image_upload_complete":
                     await _receive_image_upload(conn, frame)
                 case "order_event_ack":
-                    log.info(
-                        "point=%s acknowledged order event=%s accepted=%s",
-                        point_id,
-                        frame.order_event_ack.event_id,
-                        frame.order_event_ack.accepted,
-                    )
+                    ack = frame.order_event_ack
+                    pending = conn.pending_order_acks.get(ack.event_id)
+                    if pending is None or pending.done():
+                        log.info(
+                            "point=%s unexpected order event ack=%s accepted=%s",
+                            point_id,
+                            ack.event_id,
+                            ack.accepted,
+                        )
+                    else:
+                        if not ack.accepted:
+                            log.warning(
+                                "point=%s rejected order event=%s code=%s",
+                                point_id,
+                                ack.event_id,
+                                ack.error_code,
+                            )
+                        pending.set_result(bool(ack.accepted))
                 case _:
                     await conn.send(error_frame(ws_pb.ERROR_CODE_BAD_MESSAGE, "неподдерживаемый кадр"))
     except WebSocketDisconnect:
@@ -912,6 +991,9 @@ async def ws_endpoint(ws: WebSocket):
         for pending in conn.pending_masterdata_acks.values():
             if not pending.done():
                 pending.set_exception(ConnectionError("point WebSocket disconnected"))
+        for pending in conn.pending_order_acks.values():
+            if not pending.done():
+                pending.set_result(False)
         if image_uploads is not None:
             removed = image_uploads.discard_all(point_id, owner=conn.connection_id)
             if removed:

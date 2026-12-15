@@ -66,4 +66,11 @@ m = mq.Notice.FromString(n.SerializeToString())
 assert m.point_id == "p" and not m.HasField("version")
 e = mq.GatewayEvent(gateway_id="gw"); e.gateway_started.SetInParent()
 assert mq.GatewayEvent.FromString(e.SerializeToString()).WhichOneof("event") == "gateway_started"
+menu = ws.Frame()
+menu.menu_snapshot.request_id = "menu-1"
+menu.menu_snapshot.point_id = "p1"
+menu.menu_snapshot.version = 7
+menu.menu_snapshot.payload.fields["accepts_online_orders"].bool_value = True
+assert ws.Frame.FromString(menu.SerializeToString()).WhichOneof("body") == "menu_snapshot"
+
 print("proto OK")
