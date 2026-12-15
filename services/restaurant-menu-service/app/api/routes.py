@@ -4,6 +4,7 @@ import hashlib
 import tempfile
 import uuid
 from functools import lru_cache
+from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -13,9 +14,13 @@ from app.core.auth import require_internal
 from app.core.config import settings
 from app.core.errors import ApiError
 from app.core.keys import validate_image_key
+from app.core.menu import MenuService
 from app.core.service import ImageService
 from app.db.database import get_database_session
-from app.infrastructure.repositories import MenuImageRepository
+from app.infrastructure.repositories import (
+    MenuImageRepository,
+    PointMenuRepository,
+)
 from app.infrastructure.storage import Storage
 
 router = APIRouter()
@@ -24,6 +29,11 @@ router = APIRouter()
 @lru_cache(maxsize=1)
 def get_image_service() -> ImageService:
     return ImageService(Storage(), MenuImageRepository())
+
+
+@lru_cache(maxsize=1)
+def get_menu_service() -> MenuService:
+    return MenuService(PointMenuRepository())
 
 
 class ResolveRequest(BaseModel):
@@ -151,4 +161,46 @@ async def delete_image(
         session,
         point_id=point_id,
         image_key=validate_image_key(image_key),
+    )
+
+
+class MenuSnapshotRequest(BaseModel):
+    version: int = Field(default=0, ge=0)
+    payload: dict[str, Any]
+
+
+@router.put(
+    "/internal/v1/points/{point_id}/menu",
+    dependencies=[Depends(require_internal)],
+)
+async def store_menu(
+    point_id: uuid.UUID,
+    body: MenuSnapshotRequest,
+    session: AsyncSession = Depends(get_database_session),
+    service: MenuService = Depends(get_menu_service),
+) -> dict:
+    return await service.store(
+        session,
+        point_id=point_id,
+        version=body.version,
+        payload=body.payload,
+    )
+
+
+@router.get(
+    "/api/v1/points/{point_id}/menu",
+    dependencies=[Depends(require_internal)],
+)
+async def get_menu(
+    point_id: uuid.UUID,
+    session: AsyncSession = Depends(get_database_session),
+    service: MenuService = Depends(get_menu_service),
+    image_service: ImageService = Depends(get_image_service),
+) -> dict:
+    # The point is the source of truth for the menu. Image URLs are resolved
+    # here so consumers do not need MinIO credentials.
+    return await service.get(
+        session,
+        point_id=point_id,
+        image_service=image_service,
     )
