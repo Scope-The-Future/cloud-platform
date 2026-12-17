@@ -5,6 +5,8 @@ syntax = "proto3";
 
 package restaurant.gateway.v1;
 
+import "google/protobuf/struct.proto";
+
 option csharp_namespace = "Restaurant.Gateway.V1";
 
 message Frame {
@@ -16,13 +18,28 @@ message Frame {
     OutboxReady outbox_ready = 5;        // точка -> шлюз: «в outbox лежат события»
     UpdateAvailable update_available = 6;  // шлюз -> точка: «есть обновление»
     Error error = 7;
+    OutboxBatch outbox_batch = 8;         // точка -> шлюз: события локального outbox
+    OutboxBatchAck outbox_batch_ack = 9;  // шлюз -> точка: результат приёма batch
+    MasterdataBatch masterdata_batch = 10; // шлюз -> точка: обновления для применения
+    MasterdataBatchAck masterdata_batch_ack = 11; // точка -> шлюз: результат применения
+    MenuRequest menu_request = 12;               // точка -> шлюз: запрос меню
+    PlaceOnlineOrder place_online_order = 13;    // точка -> шлюз: создание online-заказа
+    GetOrderStatus get_order_status = 14;        // точка -> шлюз: статус заказа
+    BusinessResponse business_response = 15;     // шлюз -> точка: результат запроса
+    OrderEvent order_event = 16;                 // шлюз -> точка: событие заказа
+    OrderEventAck order_event_ack = 17;          // точка -> шлюз: подтверждение
+    DishImageUploadStart dish_image_upload_start = 18;       // точка -> шлюз: начало загрузки фото
+    DishImageChunk dish_image_chunk = 19;                    // точка -> шлюз: фрагмент фото
+    DishImageUploadComplete dish_image_upload_complete = 20; // точка -> шлюз: конец загрузки
+    DishImageUploadResult dish_image_upload_result = 21;
+    MenuSnapshot menu_snapshot = 22;     // точка -> шлюз: снимок меню
   }
 }
 
 message Hello {
   string point_id = 1;
   string token = 2;
-  uint32 protocol_version = 3;           // сейчас 1
+  uint32 protocol_version = 3;           // сейчас 2 (см. PROTOCOL_VERSION в app/main.py)
 }
 
 message HelloOk {
@@ -41,6 +58,158 @@ message UpdateAvailable {
   string kind = 1;                       // строкой намеренно: состав kind в документах не зафиксирован
   optional int64 version = 2;
   string notice_id = 3;                  // точка дедуплицирует по нему (доставка at-least-once)
+}
+
+message OutboxBatch {
+  string batch_id = 1;                    // UUID для корреляции ACK; повторы дедуплицируются по event_id
+  repeated OutboxEvent events = 2;
+}
+
+message OutboxEvent {
+  string event_id = 1;                    // UUID, ключ идемпотентности
+  string type = 2;
+  int64 occurred_at_unix_ms = 3;
+  google.protobuf.Struct data = 4;
+}
+
+enum OutboxEventStatus {
+  OUTBOX_EVENT_STATUS_UNSPECIFIED = 0;
+  OUTBOX_EVENT_STATUS_ACCEPTED = 1;
+  OUTBOX_EVENT_STATUS_DUPLICATE = 2;
+  OUTBOX_EVENT_STATUS_REJECTED = 3;
+}
+
+message OutboxEventResult {
+  string event_id = 1;
+  OutboxEventStatus status = 2;
+  string error_code = 3;
+}
+
+message OutboxBatchAck {
+  string batch_id = 1;
+  repeated OutboxEventResult results = 2;
+  bool retryable = 3;                     // true: точка должна повторить batch
+  string error_code = 4;
+  string message = 5;
+}
+
+message MasterdataBatch {
+  string batch_id = 1;
+  repeated MasterdataUpdate updates = 2;
+}
+
+message MasterdataUpdate {
+  uint64 update_id = 1;
+  string kind = 2;
+  optional int64 version = 3;
+  int32 priority = 4;
+  int64 created_at_unix_ms = 5;
+  google.protobuf.Struct payload = 6;
+}
+
+enum MasterdataUpdateStatus {
+  MASTERDATA_UPDATE_STATUS_UNSPECIFIED = 0;
+  MASTERDATA_UPDATE_STATUS_APPLIED = 1;
+  MASTERDATA_UPDATE_STATUS_DUPLICATE = 2;
+  MASTERDATA_UPDATE_STATUS_REJECTED = 3;
+  MASTERDATA_UPDATE_STATUS_SKIPPED = 4;
+}
+
+message MasterdataUpdateResult {
+  uint64 update_id = 1;
+  MasterdataUpdateStatus status = 2;
+  string error_code = 3;
+}
+
+message MasterdataBatchAck {
+  string batch_id = 1;
+  repeated MasterdataUpdateResult results = 2;
+}
+
+message MenuRequest {
+  string request_id = 1;
+  string point_id = 2;
+}
+
+message PlaceOnlineOrder {
+  string request_id = 1;
+  string guest_id = 2;
+  string idempotency_key = 3;
+  google.protobuf.Struct order = 4;
+  string point_id = 5;
+}
+
+message GetOrderStatus {
+  string request_id = 1;
+  string order_id = 2;
+  string guest_id = 3;
+}
+
+// Full menu snapshot pushed by the point. The payload matches the local
+// application contract: {accepts_online_orders: bool, items: [...]}.
+message MenuSnapshot {
+  string request_id = 1;
+  string point_id = 2;
+  uint64 version = 3;
+  google.protobuf.Struct payload = 4;
+}
+
+message BusinessResponse {
+  string request_id = 1;
+  string operation = 2;
+  bool success = 3;
+  string error_code = 4;
+  string message = 5;
+  google.protobuf.Struct payload = 6;
+}
+
+message OrderEvent {
+  string event_id = 1;
+  string event_type = 2;
+  string point_id = 3;
+  google.protobuf.Struct payload = 4;
+}
+
+message OrderEventAck {
+  string event_id = 1;
+  bool accepted = 2;
+  string error_code = 3;
+}
+
+// Загрузка фото блюда из точки напрямую через WebSocket.
+// Кадр ограничен 64 KiB, поэтому файл передаётся фрагментами:
+// Start -> Chunk(0..N) -> Complete -> Result.
+message DishImageUploadStart {
+  string request_id = 1;        // UUID загрузки, уникален в рамках соединения
+  string dish_id = 2;           // UUID блюда
+  string image_key = 3;         // внешний ключ точки, напр. "Точка1_Борщ"
+  string content_type = 4;      // image/jpeg | image/png | image/webp
+  uint32 total_size = 5;        // полный размер файла в байтах
+  string sha256 = 6;            // hex, необязательно; если задан — проверяется
+}
+
+message DishImageChunk {
+  string request_id = 1;
+  uint32 index = 2;             // строго по порядку, начиная с 0
+  bytes data = 3;               // не более 48 KiB
+}
+
+message DishImageUploadComplete {
+  string request_id = 1;
+}
+
+message DishImageUploadResult {
+  string request_id = 1;
+  string dish_id = 2;
+  string image_key = 3;
+  bool success = 4;
+  string error_code = 5;
+  string message = 6;
+  string asset_id = 7;
+  uint32 size_bytes = 8;
+  string content_type = 9;
+  string sha256 = 10;
+  string image_url = 11;        // presigned GET, если удалось получить
 }
 
 enum ErrorCode {

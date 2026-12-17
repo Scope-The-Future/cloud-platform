@@ -1,16 +1,16 @@
 # Fleet Sync: канал синхронизации, RabbitMQ и формат сообщений шлюза
 
-Статус: черновик контракта для обсуждения. Дата: 04.12.2026. Редакция 2: доставка вниз — push на точку, как в «Архитектуре».
+Статус: контракт point ↔ global. Дата: 13.12.2026. Редакция 3: бизнес-обмен точки с глобалом — Protobuf поверх WebSocket.
 Основание: «Архитектура» (модуль «Синхронизация точек» / Fleet Sync), `fleet_sync_api.md`, `ws_gateway.md`, сводка документов из контекста чата.
 Стиль как у `fleet_sync_api.md`; JSON — только ключи, без моков.
 
 Потребители контракта: клиент синхронизации на точке (сторона Артёма), сервисы глобального контура, `gateway-ws`.
 
-**Текущая реализация в этом репозитории:** Fleet Sync API, его PostgreSQL-модели, RabbitMQ-потребители и worker размещены внутри `gateway-ws`, отдельного Fleet Sync-контейнера нет. Endpoint `POST /sync/v1/updates` на самой точке намеренно остаётся внешней зависимостью и пока не реализован.
+**Текущая реализация в этом репозитории:** Fleet Sync, PostgreSQL, RabbitMQ consumers и worker размещены внутри `gateway-ws`; отдельного Fleet Sync-контейнера нет. Клиент WebSocket на локальной точке реализуется отдельно и должен использовать этот контракт.
 
 ## 1. Назначение и границы
 
-Описан контракт канала синхронизации после активации точки: события вверх (`ReceiveOutboxEvent`), мастер-данные и права вниз (`PushMasterDataUpdate`), топология RabbitMQ внутри облака и формат сообщений шлюза (Protobuf).
+Описан контракт канала синхронизации после активации точки: события вверх (`ReceiveOutboxEvent`), мастер-данные и права вниз (`PushMasterDataUpdate`), топология RabbitMQ внутри облака и Protobuf WebSocket протокол между точкой и глобалом.
 
 Не входит: подготовка и активация точки (`fleet_sync_api.md`), внутренности сервисов-потребителей событий, Локальный API-шлюз на точке (ASP.NET Core, отдельный модуль локального контура).
 
@@ -18,85 +18,64 @@
 
 Из «Архитектуры» и сводки документов:
 
-- `OutboxСобытие(Id, Тип, Данные, Статус, ПопыткиОтправки)` на точке; `EnqueueOutboxEvent`; systemd-таймер → `TrySync` (REST/HTTP) — страховка, остаётся;
+- `OutboxСобытие(Id, Тип, Данные, Статус, ПопыткиОтправки)` на точке; `EnqueueOutboxEvent`; клиент точки повторно отправляет неподтверждённые пакеты по WebSocket;
 - `ReceiveOutboxEvent(событие)`, `PushMasterDataUpdate(идТочки)` — методы Fleet Sync;
 - RabbitMQ (AMQP, очередь событий) — хранилище глобального контура; **в локальном контуре брокера нет, точка к RabbitMQ не подключается**;
 - BPMN 3.5: нет связи → буферная очередь с повторами; обновление прав применяется на терминалах немедленно, а не в общем ритме синхронизации.
 
 Соответствие: `ReceiveOutboxEvent` → п. 4.1; `PushMasterDataUpdate` → п. 4.2 и п. 6.2.
 
-**Не из документов (предложение):** пути и коды ошибок, DDL, лимиты, имена exchange/очередей/ключей, сервис `gateway-ws` и вся его роль (WebSocket в документах — только тип соединителя), формат Protobuf, токены точки и облака, график повторов и приоритеты доставки. Сам выбор «push на точку» соответствует «Архитектуре» (`PushMasterDataUpdate` → REST на точку).
+**Не из документов (предложение):** пути и коды ошибок, DDL, лимиты, имена exchange/очередей/ключей, сервис `gateway-ws` и его роль, схема Protobuf, токены, график повторов и приоритеты доставки.
 
 ## 3. Общие соглашения
 
-- Базовый путь Fleet Sync — `/api/v1`, базовый путь клиента синхронизации на точке — `/sync/v1` (предложение). Все вызовы идут только внутри VPN: к Fleet Sync — из 10.8.0.0/24 (как в `/activate`), к точке — на её `vpn_address`. HTTPS для вызовов к Fleet Sync; транспорт к точке внутри туннеля — см. п. 12, вопрос 2.
-- REST остаётся на JSON (`Content-Type: application/json`), время — ISO 8601 UTC, идентификаторы — uuid.
-- **Protobuf** — формат сообщений шлюза: кадры WebSocket «точка ↔ gateway-ws» и сообщения RabbitMQ «Fleet Sync ↔ gateway-ws» (п. 7–8). Тела бизнес-событий в RabbitMQ (п. 5) Protobuf не требуют: это сквозная передача `data` как есть.
+- Между локальной точкой и глобальным контуром используется WebSocket `/ws/v1`; каждое сообщение — один бинарный Protobuf `Frame`. WebSocket проверяется по `ALLOWED_NETS`.
+- Protobuf — формат бизнес-данных и ACK в обе стороны: outbox events вверх, updates вниз. JSON остаётся только для внутренних/admin HTTP endpoints и внутренних RabbitMQ payloads, не для point ↔ global data plane.
+- Время в Protobuf передаётся как Unix milliseconds UTC; идентификаторы событий — UUID в строковом виде.
 - Аутентификация в обе стороны:
-  - точка → облако: `Authorization: Bearer <point_token>`; в БД только хэш (`points.point_token_hash`); тот же токен точка передаёт в `Hello` при подключении к шлюзу;
-  - облако → точка: `Authorization: Bearer <push_token>`; Fleet Sync его не хранит, а вычисляет как `HMAC-SHA256(PUSH_SECRET, point_id)` (предложение); точка хранит токен и сверяет.
+  - точка аутентифицируется один раз через `Hello(point_id, token, protocol_version=2)`; в БД хранится только хэш `point_token`;
+  - обе стороны используют уже аутентифицированное WebSocket соединение для бизнес-кадров и ACK; отдельный `push_token` для доставки по WS не нужен.
   - В текущем `gateway-ws` токены выдаёт защищённый `POST /internal/points` с `X-Internal-Token`; этот endpoint — bootstrap API шлюза и не заменяет `/activate` из `fleet_sync_api.md`. Интеграция выдачи токенов в `/activate` пока не реализована.
   - При bootstrap `vpn_ip` должен входить в одну из сетей `ALLOWED_POINT_NETS`; иначе точка не регистрируется (`400 point_ip_not_allowed`). Исключение: `DEV_MODE=1` и пустой список сетей.
-- Формат ошибки — как в `fleet_sync_api.md`: `{"error_code": "", "message": ""}`.
-
-Общие ошибки эндпоинтов Fleet Sync, которые вызывает точка (п. 4.1):
-
-| Код | error_code | Причина |
-|---|---|---|
-| 401 | token_invalid | токен отсутствует, не подходит или точка не активна |
-| 403 | source_not_allowed | вызов не из VPN-подсети |
-| 404 | point_not_found | точка не найдена |
+- Ошибки handshake возвращаются как Protobuf `Error`; ошибки и результаты приёма batch — в `OutboxBatchAck`.
 
 ## 4. Эндпоинты
 
-### 4.1 POST /api/v1/outbox — приём событий (ReceiveOutboxEvent)
+### 4.1 `Frame{outbox_batch}` — приём событий (ReceiveOutboxEvent)
 
-Вызов: клиент синхронизации на точке (`TrySync`), пакетом.
+Вызов: клиент синхронизации на точке отправляет `OutboxBatch` по уже аутентифицированному WebSocket.
 
-**Статус:** реализован в `gateway-ws`. Авторизация идёт по `point_token`; состояние точки и хэш токена находятся в PostgreSQL. Приём ограничен сетями `ALLOWED_POINT_NETS`, числом событий и размером тела из настроек.
+`point_id` берётся из WebSocket `Hello`; отдельный HTTP `Authorization` не передаётся. Пакет связывается по `batch_id`, событие дедуплицируется по `event_id`. Приём ограничен `ALLOWED_NETS`, числом событий и максимальным размером WebSocket кадра (64 КБ).
 
-Запрос:
+Кадр:
 
-```json
-{
-  "point_id": "",
-  "events": [
-    {
-      "event_id": "",
-      "type": "",
-      "occurred_at": "",
-      "data": {}
-    }
-  ]
+```text
+Frame {
+  outbox_batch {
+    batch_id: "<uuid>"
+    events: [{
+      event_id: "<uuid>"
+      type: "order.created"
+      occurred_at_unix_ms: 1797180000000
+      data: { ... }
+    }]
+  }
 }
 ```
 
-`event_id` — `OutboxСобытие.Id` (uuid, ключ идемпотентности). `type` — `OutboxСобытие.Тип`. `data` — `OutboxСобытие.Данные`, JSON-объект (формат в документах не описан). Лимит пакета — 100 событий и 1 МБ (предложение). События в пакете идут в порядке возрастания времени создания.
+`data` — `google.protobuf.Struct`; `event_id` — ключ идемпотентности. События в пакете идут по времени создания, максимум 100 событий.
 
-Ответ 200:
+Ответный `Frame{outbox_batch_ack}`:
 
-```json
-{
-  "results": [
-    {
-      "event_id": "",
-      "status": "",
-      "error_code": null
-    }
-  ]
+```text
+OutboxBatchAck {
+  batch_id: "<uuid>"
+  results: [{ event_id: "<uuid>", status: ACCEPTED }]
+  retryable: false
 }
 ```
 
-`status`: `accepted` (принято и подтверждено брокером), `duplicate` (уже было принято раньше), `rejected` (событие некорректно — повтор бесполезен, `error_code = invalid_event`). Точка помечает `accepted` и `duplicate` как отправленные; `rejected` — как ошибочные, без бесконечных повторов.
-
-Ошибки (дополнительно к п. 3):
-
-| Код | error_code | Причина |
-|---|---|---|
-| 400 | invalid_body | тело не по контракту, `point_id` не совпадает с токеном |
-| 409 | point_not_active | точка не в статусе `active` |
-| 413 | too_many_events | больше 100 событий или тело больше лимита |
-| 503 | broker_unavailable | RabbitMQ не подтвердил публикацию; точка повторяет весь пакет |
+`ACCEPTED` означает, что событие сохранено и RabbitMQ подтвердил публикацию; `DUPLICATE` — событие уже было принято; `REJECTED` — повтор бесполезен. Если `retryable=true`, точка повторяет пакет с теми же `event_id`. Если сбой затронул всю пачку, `error_code` и `message` заполнены, а `results` могут быть пустыми.
 
 Порядок обработки каждого события:
 
@@ -104,61 +83,31 @@
 2. если запись новая или существует с `published_at IS NULL` — публикация в `platform.events` с подтверждением брокера (п. 5.1), затем `published_at = now()`;
 3. если запись существует и опубликована — `duplicate`, повторной публикации нет.
 
-Ответ 200 отдаётся только после подтверждений брокера по всем принятым событиям. Непубликованные строки повторно обрабатывает worker. Возможна повторная публикация, если процесс упал после broker confirm, но до фиксации `published_at`; потребители должны дедуплицировать по `message_id`.
+ACK отправляется после broker confirm для всех принятых событий. Непубликованные строки повторно обрабатывает worker. Возможна повторная публикация, если процесс упал после broker confirm, но до фиксации `published_at`; потребители дедуплицируют по `message_id`.
 
-### 4.2 POST /sync/v1/updates — доставка обновлений на точку (PushMasterDataUpdate)
+### 4.2 `Frame{masterdata_batch}` — доставка обновлений на точку (PushMasterDataUpdate)
 
-Вызов: Fleet Sync worker внутри `gateway-ws` → точка, на адрес `points.vpn_ip` и порт клиента синхронизации (порт настраивается). Эндпоинт реализует **точка** (в Router App или отдельным слушателем клиента синхронизации); аутентификация — `push_token` (п. 3).
+Вызов: Fleet Sync worker отправляет `MasterdataBatch` по WebSocket точки. `batch_id` коррелирует ответ; соединение уже аутентифицировано через `Hello`.
 
-**Статус:** worker, приоритеты, push-токен и разбор ack реализованы в `gateway-ws`. Сам HTTP endpoint-получатель на устройстве точки отсутствует, поэтому end-to-end доставка заработает после его реализации и настройки маршрута до `vpn_ip`.
+Клиент точки должен применить обновления идемпотентно по `update_id`, затем ответить `Frame{masterdata_batch_ack}`. При отсутствии ACK, разрыве соединения или ошибке пакет остаётся в очереди и будет повторён по retry-графику.
 
-Запрос:
+Обновление содержит `update_id`, `kind`, optional `version`, `priority`, `created_at_unix_ms` и `google.protobuf.Struct payload`. Права (`priority = 0`) идут перед мастер-данными (`priority = 10`).
 
-```json
-{
-  "point_id": "",
-  "updates": [
-    {
-      "update_id": null,
-      "kind": "",
-      "version": null,
-      "priority": null,
-      "created_at": "",
-      "payload": {}
-    }
-  ]
-}
+```text
+Frame{masterdata_batch {
+  batch_id: "<uuid>"
+  updates: [{ update_id: 42, kind: "rights", payload: { ... } }]
+}}
 ```
 
-Порядок в массиве — порядок применения: права (`kind = rights`, `priority = 0`) первыми, затем мастер-данные (`priority = 10`; значения — предложение). Пакет — до 50 обновлений и 1 МБ (предложение). Формат `payload` в документах не описан.
-
-Ответ 200:
-
-```json
-{
-  "results": [
-    {
-      "update_id": null,
-      "status": "",
-      "error_code": null
-    }
-  ]
-}
+```text
+Frame{masterdata_batch_ack {
+  batch_id: "<uuid>"
+  results: [{ update_id: 42, status: APPLIED }]
+}}
 ```
 
-`status`: `applied` (применено), `duplicate` (этот `update_id` уже применялся — точка дедуплицирует), `rejected` (применить нельзя; `error_code` задаёт точка, например `invalid_update`, `migration_failed`), `skipped` (не применялось, потому что предыдущее обновление пакета отклонено: порядок «миграции, затем данные» нарушать нельзя). Отдельного подтверждения нет: ответ точки и есть ack.
-
-Fleet Sync по ответу: `applied` и `duplicate` — `acked_at = now()`; `rejected` — `failed_at = now()`, `last_error`, алерт, без бесконечных повторов; `skipped` — повтор позже.
-
-Ошибки точки:
-
-| Код | error_code | Причина |
-|---|---|---|
-| 400 | invalid_body | тело не по контракту |
-| 401 | token_invalid | `push_token` не подходит |
-| 403 | source_not_allowed | вызов не из VPN-подсети (точка проверяет источник; при NAT на wg-хосте это 10.8.0.1) |
-| 409 | point_id_mismatch | `point_id` не этой точки |
-| 503 | busy | точка применяет миграцию; Fleet Sync повторит позже |
+Статусы: `APPLIED`, `DUPLICATE`, `REJECTED` и `SKIPPED`. ACK содержит результат для каждого `update_id`. `APPLIED`/`DUPLICATE` помечаются доставленными; `REJECTED` — терминальная ошибка; `SKIPPED` повторяется позже.
 
 Правила воркера доставки в Fleet Sync (предложение):
 
@@ -198,27 +147,25 @@ Fleet Sync по ответу: `applied` и `duplicate` — `acked_at = now()`; `
 ### 6.1 Вверх
 
 ```text
-точка                      Fleet Sync                  RabbitMQ              сервисы
-  | OutboxСобытие в таблице     |                          |                     |
-  |-- WS: OutboxReady --> gateway-ws -> gateway.events --> |  (подсказка, не данные)
-  |-- POST /outbox ----------->| inbox_events insert       |                     |
-  |                            |-- publish (confirm) ---->| platform.events     |
-  |<-- 200 accepted/duplicate -|                          |-- point.order.* --->|
-  | пометить как отправленное   |                          |                     |
+точка                          gateway-ws / Fleet Sync       RabbitMQ          сервисы
+  | OutboxBatch (Protobuf) -->| inbox_events insert          |                  |
+  |                           |-- publish (confirm) -------->| platform.events  |
+  |<-- OutboxBatchAck --------|                              |-- point.order ->|
+  | пометить ack-события       |                              |                  |
 ```
 
-`OutboxReady` — только подсказка «данные сейчас придут» (Fleet Sync может учесть как признак жизни точки). Данные всегда идут по REST; потеря сигнала ничего не теряет — `TrySync` по таймеру остаётся страховкой.
+`OutboxReady` остаётся необязательным сигналом присутствия/ожидания пакета. Фактическое содержимое и подтверждение идут отдельными Protobuf кадрами; при разрыве точка повторяет неподтверждённые события с прежними `event_id`.
 
 ### 6.2 Вниз
 
 ```text
 сервис -> platform.masterdata -> Fleet Sync: point_updates (tx) -> ack брокеру
-Fleet Sync (воркер доставки) -- POST /sync/v1/updates (push_token) --> точка
-точка применяет (ApplyMasterDataUpdate) -> 200: results[applied | duplicate | rejected | skipped]
+Fleet Sync (воркер) -- MasterdataBatch (Protobuf) --> точка по WebSocket
+точка применяет (ApplyMasterDataUpdate) -> MasterdataBatchAck (Protobuf)
 Fleet Sync: acked_at по applied и duplicate; rejected — алерт; skipped — повтор
 ```
 
-Нет связи (BPMN 3.5): таймаут или отказ → `attempts + 1`, `next_attempt_at` по графику повторов; обновления остаются в `point_updates`. `point.online` от шлюза запускает немедленную попытку (права первыми). WebSocket здесь только индикатор присутствия: фактом доставки считается ответ точки на `POST`, а не состояние сокета. Права: отдельная немедленная попытка вне очереди, без ожидания общего ритма. При старте Fleet Sync воркер подхватывает все записи с `next_attempt_at <= now()`.
+Нет связи или ACK не получен: timeout → `attempts + 1`, `next_attempt_at` по графику; обновления остаются в `point_updates`. `point.online` запускает немедленную попытку (права первыми). Фактом обработки считается `MasterdataBatchAck`, а не само состояние сокета.
 
 ## 7. Шлюз ↔ Fleet Sync: сообщения RabbitMQ (Protobuf)
 
@@ -244,7 +191,7 @@ Fleet Sync: acked_at по applied и duplicate; rejected — алерт; skipped
 | `notice.failed` | в MVP не используется |
 | `gateway.started` | считать все точки этого `gateway_id` offline, сверить по `GET /internal/connections` |
 
-В MVP (push на точку) `Notice` и `UpdateAvailable` не используются: схема и очередь оставлены как запас на случай, если точке понадобится сигнал «заберите обновление» (например, нельзя открыть входящий порт); если не понадобятся — убрать вместе с `fleet.notify`. При использовании доставка `Notice` — at-least-once: точка дедуплицирует по `notice_id`. Запасной путь шлюза без RabbitMQ — HTTP: `POST /internal/notify` (JSON) и хук событий в Fleet Sync (JSON-представление `GatewayEvent`).
+`Notice` и `UpdateAvailable` — только управляющий сигнал без payload обновления. Бизнес-данные всегда идут отдельным `MasterdataBatch` Protobuf кадром. Доставка `Notice` — at-least-once: точка дедуплицирует по `notice_id`. Запасной путь шлюза без RabbitMQ — внутренние HTTP endpoints `/internal/notify` (JSON) и `/internal/gateway/events` (JSON-представление `GatewayEvent`); они не являются point ↔ global data plane.
 
 Вдобавок к `gateway.started` компонент периодически (по умолчанию раз в 30 секунд) сверяет присутствие через `/internal/connections`. Это восстанавливает состояние, если отдельное событие `point.online` или `point.offline` не дошло.
 
@@ -254,17 +201,21 @@ Fleet Sync: acked_at по applied и duplicate; rejected — алерт; skipped
 
 | Вариант `Frame.body` | № | Направление | Поля |
 |---|---|---|---|
-| `hello` | 1 | точка → шлюз, первый кадр | `point_id`, `token`, `protocol_version` (сейчас 1) |
+| `hello` | 1 | точка → шлюз, первый кадр | `point_id`, `token`, `protocol_version` (сейчас 2) |
 | `hello_ok` | 2 | шлюз → точка | `server_time_unix_ms`, `heartbeat_sec` |
 | `ping` | 3 | шлюз → точка (heartbeat); точка может слать тоже | — |
 | `pong` | 4 | ответ | — |
 | `outbox_ready` | 5 | точка → шлюз | `count` |
 | `update_available` | 6 | шлюз → точка (запас, в MVP не используется) | `kind` (строка), `version?`, `notice_id` |
 | `error` | 7 | шлюз → точка | `code` (`ErrorCode`), `message` |
+| `outbox_batch` | 8 | точка → шлюз | `batch_id`, `events[]` (`event_id`, `type`, Unix ms, `Struct data`) |
+| `outbox_batch_ack` | 9 | шлюз → точка | результаты по event_id, `retryable`, ошибка batch |
+| `masterdata_batch` | 10 | шлюз → точка | `batch_id`, `updates[]` (`update_id`, kind, version, priority, Unix ms, `Struct payload`) |
+| `masterdata_batch_ack` | 11 | точка → шлюз | результаты `applied`, `duplicate`, `rejected` или `skipped` по update_id |
 
 Коды `ErrorCode`: `AUTH_FAILED`, `BAD_MESSAGE`, `UNSUPPORTED_VERSION`, `INTERNAL`. После `Error` при рукопожатии шлюз закрывает соединение с кодом 1008.
 
-Рукопожатие: первый кадр — `hello` в течение 10 с; версия не 1 → `UNSUPPORTED_VERSION`; неверный токен → `AUTH_FAILED`. Один `point_id` — одно соединение: новое вытесняет старое (старому — закрытие с кодом 4000). Тишина дольше трёх интервалов heartbeat — закрытие с кодом 4001.
+Рукопожатие: первый кадр — `hello` в течение 10 с; версия не 2 → `UNSUPPORTED_VERSION`; неверный токен → `AUTH_FAILED`. Один `point_id` — одно соединение: новое вытесняет старое (старому — закрытие с кодом 4000). Тишина дольше трёх интервалов heartbeat — закрытие с кодом 4001.
 
 Эволюция схемы: номера полей не переиспользуются; неизвестные поля и варианты `oneof` получатель игнорирует; новое добавляется под новыми номерами; несовместимое меняет `protocol_version`. `kind` — строка намеренно: состав значений в документах не зафиксирован.
 
@@ -330,43 +281,53 @@ CREATE INDEX point_updates_due ON point_updates (next_attempt_at, point_id, prio
     WHERE acked_at IS NULL AND failed_at IS NULL;
 ```
 
-`push_token` в БД не хранится: Fleet Sync вычисляет `HMAC-SHA256(PUSH_SECRET, point_id)`; смена `PUSH_SECRET` потребует выдать точкам новые токены. `inbox_events` хранит событие целиком до успешной публикации и в течение срока дедупликации. Чистка: опубликованные `inbox_events` и терминальные (`acked_at` или `failed_at`) `point_updates` старше 30 дней (срок — предложение).
+Bootstrap API пока возвращает `push_token` для совместимости, но он не используется в новом point ↔ global data plane: после Protobuf `Hello` обе стороны передают обновления по аутентифицированному WebSocket. `inbox_events` хранит событие целиком до успешной публикации и в течение срока дедупликации. Чистка: опубликованные `inbox_events` и терминальные (`acked_at` или `failed_at`) `point_updates` старше 30 дней (срок — предложение).
 
 В текущей миграции gateway создаёт собственную минимальную таблицу `points`, а не изменяет таблицу из `fleet_sync_api.md`. Если в целевой общей БД уже есть таблица `points`, схему нужно согласовать до применения миграции.
 
 ## 10. Надёжность и безопасность
 
-- Вверх: at-least-once от точки + дедупликация по `event_id` + подтверждение брокера до ответа 200. При сбое между подтверждением брокера и фиксацией `published_at` возможна повторная публикация; потребители идемпотентны по `message_id`.
-- Вниз: at-least-once; доставленным обновление считается после ответа точки `applied` или `duplicate`; точка идемпотентна по `update_id`.
+- Вверх: at-least-once от точки + дедупликация по `event_id` + ACK после подтверждения брокера. При сбое между подтверждением брокера и фиксацией `published_at` возможна повторная публикация; потребители идемпотентны по `message_id`.
+- Вниз: at-least-once; доставленным обновление считается после `MasterdataBatchAck` со статусом `APPLIED` или `DUPLICATE`; точка идемпотентна по `update_id`.
 - Порядок вниз: одна доставка «в полёте» на точку, пакет применяется в порядке массива, права идут вне очереди. Порядок вверх: гарантируется в пределах пакета и очереди потребителя; если потребителям нужен порядок событий одной точки — нужен монотонный номер события в `OutboxСобытие` (открытый вопрос).
-- Токены: `point_token` (точка → облако и `Hello` шлюза) — в БД хэш; `push_token` (облако → точка) — вычисляется, не хранится; на точке лежит в файле с правами 600; в логи не пишутся.
-- Точка принимает вызовы только из VPN-подсети: слушатель привязан к адресу туннеля (10.8.0.x), а не к 0.0.0.0, файрвол закрывает остальное.
+- Токен: `point_token` передаётся только в `Hello`; в БД хранится его хэш. После handshake отдельный `push_token` для WebSocket-кадров не используется.
+- WebSocket handshake разрешён только из настроенной VPN-подсети; доступ к глобальному порту шлюза закрывается firewall для посторонних сетей.
 - Порты RabbitMQ (5672, 15672) наружу не публикуются, кроме отладочного стенда: точкам брокер не нужен.
 
 ## 11. Проверка на виртуалке
 
-1. Создать запись точки через `POST /internal/points` с `X-Internal-Token` и адресом внутри `ALLOWED_POINT_NETS`; получить `point_token` и `push_token`. Адрес вне разрешённых сетей отклоняется. Это временный bootstrap-путь, пока выдача токенов не интегрирована в `/activate`.
-2. `POST /outbox` с одним событием → 200 `accepted`; сообщение в `platform.events`.
-3. Тот же запрос ещё раз → `duplicate`, в брокере второго сообщения нет.
-4. Остановить RabbitMQ → `POST /outbox` → 503; запустить → повтор → `accepted`, в брокере одно сообщение.
-5. Опубликовать в `platform.masterdata` обновление → строка в `point_updates` → воркер делает `POST /sync/v1/updates` на `vpn_ip` → `applied` → `acked_at` заполнен; повторный запуск воркера ничего не шлёт.
+1. Создать запись точки через `POST /internal/points` с `X-Internal-Token` и адресом внутри `ALLOWED_POINT_NETS`; получить `point_token`. `push_token` в новом протоколе не используется.
+2. Подключиться к `/ws/v1` с `Hello(protocol_version=2)`, отправить `OutboxBatch` с одним событием → получить `OutboxBatchAck(accepted)`; сообщение появляется в `platform.events`.
+3. Повторить событие с тем же `event_id` → получить `duplicate`, второй публикации в брокер нет.
+4. Остановить RabbitMQ → `OutboxBatchAck(retryable=true)`; запустить брокер и повторить тот же batch → событие публикуется.
+5. Опубликовать в `platform.masterdata` обновление → строка в `point_updates` → worker отправляет `MasterdataBatch` по WebSocket → точка отвечает `MasterdataBatchAck(applied)` → `acked_at` заполнен.
 6. Повторить то же обновление с тем же `update_id` → точка отвечает `duplicate`.
 7. Опубликовать права и мастер-данные подряд → права уходят первыми и отдельным пакетом.
 8. Остановить клиент синхронизации на точке → попытки с нарастающей паузой, записи остаются; запустить → доставлено.
 9. Выключить туннель → воркер не шлёт в пустоту; после `point.online` — немедленная попытка.
 10. Точка отклоняет первое обновление пакета (`rejected`) → остальные `skipped`, алерт, порядок не нарушен.
-11. Неверный `push_token` → 401; вызов не из VPN-подсети → 403.
+11. Неверный `point_token` в `Hello` → `Error(AUTH_FAILED)`; подключение не из разрешённой VPN-подсети → WebSocket handshake отклонён.
 12. Перезапуск шлюза → `gateway.started`, Fleet Sync сверил присутствие по `/internal/connections`.
 13. Кадр WS с мусором или текстом → `Error(BAD_MESSAGE)`, соединение живо; `protocol_version = 2` → `UNSUPPORTED_VERSION`.
 14. Байтовые примеры из п. 8 совпадают на стороне .NET.
 
+### 11.1. Автотесты в репозитории
+
+```bash
+cd cloud-platform/services/gateway-ws
+python tests/test_proto.py
+python tests/test_offline.py
+python -m unittest tests.test_fleet_sync_core
+pip install -r requirements-test.txt
+python -m unittest tests.test_integration -v    # нужен Docker
+```
+
+`tests/test_integration.py` поднимает `postgres:16-alpine` и `rabbitmq:4-management` через testcontainers, применяет Alembic-миграцию и проверяет: публикацию `OutboxBatch` в `platform.events`, дедупликацию `event_id`, приём `platform.masterdata` → `point_updates` → ACK → `acked_at`, дедупликацию `message_id`, а также недоступность брокера (событие остаётся с `published_at IS NULL` и публикуется reconciler'ом после восстановления). Без Docker тест помечается `skipped`.
+
 ## 12. Открытые вопросы
 
-1. **Слушатель на точке:** порт и кто принимает `POST /sync/v1/updates` — Router App или отдельный слушатель клиента синхронизации (сторона Артёма); привязка к адресу туннеля.
-2. **Транспорт на точку:** внутри WireGuard достаточно HTTP + `push_token` (предложение) или нужен HTTPS (сертификаты на адрес 10.8.0.x усложняют установку).
-3. **Маршрут облако → точка:** из K8s до 10.8.0.0/24 через wg-хост (в `fleet_sync_api.md`, п. 7 описана обратная маршрутизация wg0 → кластер) и какой адрес источника увидит точка (при NAT на wg-хосте — 10.8.0.1). Для входящих вызовов важен `PersistentKeepalive` точки (сейчас 25 — подходит).
-4. Названия типов событий точки (`type`), форматы `data` и `payload` — в документах не описаны.
-5. Уже существующие обмены сервисов (в compose `order-service` и `booking-service` зависят от RabbitMQ): какие exchange и очереди они используют — привести п. 5 к ним.
-6. Номер события для порядка (п. 10), лимиты и срок хранения dead-letter и `point_updates`.
-7. Интеграция выдачи токенов с `/activate` из `fleet_sync_api.md`: пока используется внутренний `POST /internal/points`; проверка токена `gateway-ws` читает активную точку и хэш из PostgreSQL, legacy-токены из env оставлены для совместимости.
-8. Числа по умолчанию (100 событий, 50 обновлений, 1 МБ, 64 КБ, график повторов, 10 с на `Hello`, 30 дней) — обсудить и зафиксировать.
+1. Названия типов событий точки (`type`), форматы `data` и `payload` — в документах не описаны.
+2. Уже существующие обмены сервисов (в compose `order-service` и `booking-service` зависят от RabbitMQ): какие exchange и очереди они используют — привести п. 5 к ним.
+3. Номер события для порядка, лимиты payload и срок хранения dead-letter и `point_updates`.
+4. Интеграция выдачи токенов с `/activate` из `fleet_sync_api.md`: пока используется внутренний `POST /internal/points`; проверка токена `gateway-ws` читает активную точку и хэш из PostgreSQL, legacy-токены из env оставлены для совместимости.
+8. Числа по умолчанию (100 событий/обновлений в batch, 64 КБ на Protobuf кадр, график повторов, 10 с на `Hello`, 30 дней) — обсудить и зафиксировать.

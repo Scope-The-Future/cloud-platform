@@ -1,6 +1,5 @@
-"""WS-шлюз gateway-ws. Формат сообщений — Protobuf (proto/gateway_ws.proto, proto/gateway_mq.proto).
+"""WS-шлюз gateway-ws. Point-to-cloud sync uses binary Protobuf WebSocket frames.
 
-Шлюз — сигнальный канал: данные идут по REST, здесь только «разбудить».
 Состояние — реестр point_id -> соединение (MVP: одна реплика, uvicorn --workers 1).
 Недоставленное хранит Fleet Sync, не шлюз.
 """
@@ -14,9 +13,12 @@ import logging
 import os
 import socket
 import time
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from uuid import UUID
+from ipaddress import ip_address
+from urllib.parse import quote
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import text
@@ -24,19 +26,27 @@ from sqlalchemy.exc import SQLAlchemyError
 from fastapi import (Depends, FastAPI, Header, HTTPException, WebSocket,
                      WebSocketDisconnect)
 from fastapi.responses import JSONResponse
-from google.protobuf.json_format import MessageToDict
+from google.protobuf.json_format import MessageToDict, ParseDict
 from google.protobuf.message import DecodeError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from . import gateway_mq_pb2 as mq_pb
 from . import gateway_ws_pb2 as ws_pb
+from .api.schemas import OutboxEventRequest, OutboxRequest
 from .api.routes import router as fleet_router
-from .core.errors import ApiError
+from .core.errors import ApiError, PermanentDeliveryError
 from .core.service import FleetSyncService
 from .core.settings import Settings
 from .db.database import dispose_database, engine, session_factory
+from .db.models import PointUpdate
 from .infrastructure.rabbitmq import RabbitMQ
 from .infrastructure.repositories import PointRepository
+from .infrastructure.menu_images import (
+    ImageUploadConfig,
+    ImageUploadManager,
+    UploadError,
+    UploadSession,
+)
 from .mq import Mq
 
 # ---------- конфигурация ----------
@@ -50,11 +60,23 @@ TOKENS: dict[str, str] = json.loads(os.getenv("TOKENS_JSON") or "{}")
 INTERNAL_TOKEN = os.getenv("INTERNAL_TOKEN", "")             # секрет для /internal/* и вызовов в Fleet Sync
 FLEET_SYNC_URL = os.getenv("FLEET_SYNC_URL", "").rstrip("/")
 FLEET_EVENTS_PATH = os.getenv("FLEET_EVENTS_PATH", "/internal/gateway/events")  # запасной HTTP-путь, сверить
+ORDER_SERVICE_URL = os.getenv("ORDER_SERVICE_URL", "http://localhost:8003").rstrip("/")
+MENU_SERVICE_URL = os.getenv("MENU_SERVICE_URL", "http://localhost:8002").rstrip("/")
+MENU_SERVICE_PATH = os.getenv(
+    "MENU_SERVICE_PATH", "/api/v1/points/{point_id}/menu"
+)
+BUSINESS_TIMEOUT_SEC = float(os.getenv("BUSINESS_TIMEOUT_SEC", "10"))
+IMAGE_UPLOAD_TIMEOUT_SEC = float(os.getenv("IMAGE_UPLOAD_TIMEOUT_SEC", "60"))
+ORDER_EVENT_ACK_TIMEOUT_SEC = float(
+    os.getenv("ORDER_EVENT_ACK_TIMEOUT_SEC", "10")
+)
 ALLOWED_NETS = [ipaddress.ip_network(n.strip())
                 for n in os.getenv("ALLOWED_NETS", "").split(",") if n.strip()]
 # ALLOWED_NETS — подсеть VPN, напр. "10.8.0.0/24". Пусто = проверка выключена.
 GATEWAY_ID = os.getenv("GATEWAY_ID", socket.gethostname())
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
+MASTERDATA_ACK_TIMEOUT_SEC = 10.0
+MAX_WS_FRAME_BYTES = 65536
 
 CLOSE_REPLACED = 4000
 CLOSE_HEARTBEAT = 4001
@@ -65,6 +87,7 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
 log = logging.getLogger("gateway-ws")
 
 http: httpx.AsyncClient | None = None
+image_uploads: ImageUploadManager | None = None
 
 
 # ---------- кадры Protobuf ----------
@@ -135,12 +158,23 @@ def outbox_ready_event(point_id: str, count: int) -> "mq_pb.GatewayEvent":
 class Conn:
     ws: WebSocket
     point_id: str
+    token: str
     last_seen: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # один send за раз
+    connection_id: str = field(default_factory=lambda: uuid4().hex)
+    pending_masterdata_acks: dict[
+        str, asyncio.Future[ws_pb.MasterdataBatchAck]
+    ] = field(default_factory=dict)
+    pending_order_acks: dict[str, asyncio.Future[bool]] = field(
+        default_factory=dict
+    )
 
     async def send(self, frame: "ws_pb.Frame") -> None:
+        payload = frame.SerializeToString()
+        if len(payload) > MAX_WS_FRAME_BYTES:
+            raise ValueError("Protobuf WebSocket frame exceeds 64 KiB")
         async with self.lock:
-            await asyncio.wait_for(self.ws.send_bytes(frame.SerializeToString()), SEND_TIMEOUT_SEC)
+            await asyncio.wait_for(self.ws.send_bytes(payload), SEND_TIMEOUT_SEC)
 
     async def close(self, code: int, reason: str = "") -> None:
         with contextlib.suppress(Exception):
@@ -148,6 +182,521 @@ class Conn:
 
 
 connections: dict[str, Conn] = {}
+
+
+async def send_masterdata_batch(
+    point_id: UUID,
+    updates: list[PointUpdate],
+) -> dict[int, tuple[str, str | None]]:
+    conn = connections.get(str(point_id))
+    if conn is None:
+        raise ConnectionError(f"point {point_id} is offline")
+
+    batches: list[list[PointUpdate]] = []
+    current: list[PointUpdate] = []
+    for update in updates:
+        candidate = current + [update]
+        if len(_masterdata_frame(candidate).SerializeToString()) > MAX_WS_FRAME_BYTES:
+            if not current:
+                raise PermanentDeliveryError(
+                    f"masterdata update {update.update_id} exceeds the 64 KiB frame limit"
+                )
+            batches.append(current)
+            current = [update]
+            if len(_masterdata_frame(current).SerializeToString()) > MAX_WS_FRAME_BYTES:
+                raise PermanentDeliveryError(
+                    f"masterdata update {update.update_id} exceeds the 64 KiB frame limit"
+                )
+        else:
+            current = candidate
+    if current:
+        batches.append(current)
+
+    all_results: dict[int, tuple[str, str | None]] = {}
+    for batch_updates in batches:
+        all_results.update(await _send_masterdata_subbatch(conn, batch_updates))
+    return all_results
+
+
+async def send_order_event(
+    point_id: str,
+    event_id: str,
+    event_type: str,
+    payload: dict,
+) -> bool:
+    """Send an order event and wait for the point's acknowledgement.
+
+    The broker message must not be acknowledged before the point applies the
+    event. ``False`` means the point rejected it or did not answer in time, so
+    the caller can schedule a retry.
+    """
+    conn = connections.get(point_id)
+    if conn is None:
+        raise ConnectionError(f"point {point_id} is offline")
+
+    frame = ws_pb.Frame()
+    event = frame.order_event
+    event.event_id = event_id
+    event.event_type = event_type
+    event.point_id = point_id
+    ParseDict(payload, event.payload)
+
+    future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    conn.pending_order_acks[event_id] = future
+    try:
+        await conn.send(frame)
+        return await asyncio.wait_for(
+            future,
+            timeout=ORDER_EVENT_ACK_TIMEOUT_SEC,
+        )
+    except asyncio.TimeoutError:
+        log.warning(
+            "point=%s order event=%s acknowledgement timed out",
+            point_id,
+            event_id,
+        )
+        return False
+    finally:
+        conn.pending_order_acks.pop(event_id, None)
+
+
+def _masterdata_frame(updates: list[PointUpdate]) -> ws_pb.Frame:
+    frame = ws_pb.Frame()
+    batch = frame.masterdata_batch
+    batch.batch_id = str(uuid4())
+    for update in updates:
+        item = batch.updates.add()
+        item.update_id = update.update_id
+        item.kind = update.kind
+        item.priority = update.priority
+        item.created_at_unix_ms = int(update.created_at.timestamp() * 1000)
+        if update.version is not None:
+            item.version = update.version
+        ParseDict(update.payload, item.payload)
+    return frame
+
+
+async def _send_masterdata_subbatch(
+    conn: Conn,
+    updates: list[PointUpdate],
+) -> dict[int, tuple[str, str | None]]:
+    frame = _masterdata_frame(updates)
+    batch_id = frame.masterdata_batch.batch_id
+    future: asyncio.Future[ws_pb.MasterdataBatchAck] = (
+        asyncio.get_running_loop().create_future()
+    )
+    conn.pending_masterdata_acks[batch_id] = future
+    try:
+        await conn.send(frame)
+        ack = await asyncio.wait_for(future, timeout=MASTERDATA_ACK_TIMEOUT_SEC)
+        if ack.batch_id != batch_id:
+            raise ValueError("point acknowledged a different masterdata batch")
+
+        status_names = {
+            ws_pb.MASTERDATA_UPDATE_STATUS_APPLIED: "applied",
+            ws_pb.MASTERDATA_UPDATE_STATUS_DUPLICATE: "duplicate",
+            ws_pb.MASTERDATA_UPDATE_STATUS_REJECTED: "rejected",
+            ws_pb.MASTERDATA_UPDATE_STATUS_SKIPPED: "skipped",
+        }
+        results: dict[int, tuple[str, str | None]] = {}
+        for result in ack.results:
+            status = status_names.get(result.status)
+            if status is None or result.update_id in results:
+                raise ValueError("point returned an invalid masterdata result")
+            results[result.update_id] = (status, result.error_code or None)
+        expected_ids = {update.update_id for update in updates}
+        if set(results) != expected_ids:
+            raise ValueError("point did not acknowledge every masterdata update")
+        return results
+    except (WebSocketDisconnect, OSError, RuntimeError) as error:
+        raise ConnectionError(f"masterdata WebSocket delivery failed: {error}") from error
+    finally:
+        conn.pending_masterdata_acks.pop(batch_id, None)
+
+
+def _acknowledge_masterdata(
+    conn: Conn,
+    ack: ws_pb.MasterdataBatchAck,
+) -> None:
+    future = conn.pending_masterdata_acks.get(ack.batch_id)
+    if future is None or future.done():
+        log.warning(
+            "Ignoring unexpected masterdata acknowledgement point=%s batch=%s",
+            conn.point_id,
+            ack.batch_id,
+        )
+        return
+    future.set_result(ack)
+
+
+async def _receive_outbox_batch(conn: Conn, batch: ws_pb.OutboxBatch) -> None:
+    frame = ws_pb.Frame()
+    ack = frame.outbox_batch_ack
+    ack.batch_id = batch.batch_id
+    if not batch.batch_id:
+        ack.error_code = "invalid_batch"
+        ack.message = "batch_id is required"
+        await conn.send(frame)
+        return
+
+    try:
+        events = [
+            OutboxEventRequest(
+                event_id=UUID(event.event_id),
+                type=event.type,
+                occurred_at=datetime.fromtimestamp(
+                    event.occurred_at_unix_ms / 1000,
+                    tz=timezone.utc,
+                ),
+                data=(
+                    MessageToDict(event.data, preserving_proto_field_name=True)
+                    if event.HasField("data")
+                    else {}
+                ),
+            )
+            for event in batch.events
+        ]
+        request = OutboxRequest(point_id=UUID(conn.point_id), events=events)
+    except (ValidationError, ValueError, OverflowError, OSError) as error:
+        ack.error_code = "invalid_body"
+        ack.message = str(error)
+        await conn.send(frame)
+        return
+
+    source_ip = None
+    if conn.ws.client is not None:
+        try:
+            source_ip = ip_address(conn.ws.client.host)
+        except ValueError:
+            pass
+
+    try:
+        results = await app.state.fleet_service.receive_outbox(
+            request,
+            f"Bearer {conn.token}",
+            source_ip,
+        )
+    except ApiError as error:
+        ack.retryable = error.status_code >= 500
+        ack.error_code = error.error_code
+        ack.message = error.message
+    except Exception as error:
+        log.exception("point=%s protobuf outbox processing failed", conn.point_id)
+        ack.retryable = True
+        ack.error_code = "internal_error"
+        ack.message = str(error)
+    else:
+        statuses = {
+            "accepted": ws_pb.OUTBOX_EVENT_STATUS_ACCEPTED,
+            "duplicate": ws_pb.OUTBOX_EVENT_STATUS_DUPLICATE,
+            "rejected": ws_pb.OUTBOX_EVENT_STATUS_REJECTED,
+        }
+        for result in results:
+            item = ack.results.add()
+            item.event_id = str(result.event_id)
+            item.status = statuses[result.status]
+            item.error_code = result.error_code or ""
+
+    await conn.send(frame)
+
+
+def _business_response(
+    request_id: str,
+    operation: str,
+    *,
+    payload: dict | None = None,
+    error_code: str = "",
+    message: str = "",
+) -> ws_pb.Frame:
+    frame = ws_pb.Frame()
+    response = frame.business_response
+    response.request_id = request_id
+    response.operation = operation
+    response.success = not error_code
+    response.error_code = error_code
+    response.message = message
+    if payload is not None:
+        ParseDict(payload, response.payload)
+    return frame
+
+
+async def _business_http(
+    conn: Conn,
+    request_id: str,
+    operation: str,
+    method: str,
+    url: str,
+    *,
+    body: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> None:
+    if http is None:
+        await conn.send(_business_response(request_id, operation, error_code="gateway_not_ready", message="gateway HTTP client is not ready"))
+        return
+    try:
+        response = await http.request(
+            method,
+            url,
+            json=body,
+            headers=headers or {},
+            timeout=BUSINESS_TIMEOUT_SEC,
+        )
+        data = response.json()
+        if response.is_success:
+            await conn.send(_business_response(request_id, operation, payload=data))
+        else:
+            error_code = data.get("error_code", "business_request_failed") if isinstance(data, dict) else "business_request_failed"
+            message = data.get("message", response.reason_phrase) if isinstance(data, dict) else response.reason_phrase
+            await conn.send(_business_response(request_id, operation, error_code=error_code, message=message))
+    except (httpx.HTTPError, ValueError) as error:
+        await conn.send(_business_response(request_id, operation, error_code="business_service_unavailable", message=str(error)))
+
+
+async def _receive_business_request(conn: Conn, frame: ws_pb.Frame) -> None:
+    kind = frame.WhichOneof("body")
+    if kind == "menu_request":
+        request = frame.menu_request
+        if not request.request_id or request.point_id != conn.point_id:
+            await conn.send(_business_response(request.request_id, "get_menu", error_code="invalid_request", message="request_id and matching point_id are required"))
+            return
+        await _business_http(
+            conn, request.request_id, "get_menu", "GET",
+            f"{MENU_SERVICE_URL}{MENU_SERVICE_PATH.format(point_id=request.point_id)}",
+            headers={"X-Internal-Token": INTERNAL_TOKEN},
+        )
+        return
+    if kind == "place_online_order":
+        request = frame.place_online_order
+        if (
+            not request.request_id
+            or not request.guest_id
+            or request.point_id != conn.point_id
+        ):
+            await conn.send(_business_response(request.request_id, "place_online_order", error_code="invalid_request", message="request_id, guest_id and matching point_id are required"))
+            return
+        order = MessageToDict(request.order, preserving_proto_field_name=True) if request.HasField("order") else {}
+        order["point_id"] = request.point_id
+        idempotency_key = request.idempotency_key or str(
+            order.get("operation_id") or order.get("operationId") or ""
+        )
+        if not idempotency_key:
+            await conn.send(_business_response(request.request_id, "place_online_order", error_code="invalid_request", message="operationId is required in the order DTO"))
+            return
+        await _business_http(
+            conn, request.request_id, "place_online_order", "POST",
+            f"{ORDER_SERVICE_URL}/internal/v1/business/orders",
+            body=order,
+            headers={
+                "X-Internal-Token": INTERNAL_TOKEN,
+                "X-Guest-Id": request.guest_id,
+                "Idempotency-Key": idempotency_key,
+            },
+        )
+        return
+    if kind == "get_order_status":
+        request = frame.get_order_status
+        if not request.request_id or not request.order_id or not request.guest_id:
+            await conn.send(_business_response(request.request_id, "get_order_status", error_code="invalid_request", message="request_id, order_id and guest_id are required"))
+            return
+        await _business_http(
+            conn, request.request_id, "get_order_status", "GET",
+            f"{ORDER_SERVICE_URL}/internal/v1/business/orders/{request.order_id}",
+            headers={
+                "X-Internal-Token": INTERNAL_TOKEN,
+                "X-Guest-Id": request.guest_id,
+                "X-Point-Id": conn.point_id,
+            },
+        )
+        return
+    await conn.send(_business_response("", "", error_code="unsupported_business_request", message="unsupported business frame"))
+
+
+async def _receive_menu_snapshot(conn: Conn, frame: ws_pb.Frame) -> None:
+    request = frame.menu_snapshot
+    if not request.request_id or request.point_id != conn.point_id:
+        await conn.send(_business_response(
+            request.request_id,
+            "menu_snapshot",
+            error_code="invalid_request",
+            message="request_id and matching point_id are required",
+        ))
+        return
+    payload = (
+        MessageToDict(request.payload, preserving_proto_field_name=True)
+        if request.HasField("payload")
+        else {}
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        await conn.send(_business_response(
+            request.request_id,
+            "menu_snapshot",
+            error_code="invalid_body",
+            message="payload.items must be a list",
+        ))
+        return
+    await _business_http(
+        conn,
+        request.request_id,
+        "menu_snapshot",
+        "PUT",
+        f"{MENU_SERVICE_URL}/internal/v1/points/{quote(conn.point_id, safe='')}/menu",
+        body={"version": int(request.version), "payload": payload},
+        headers={"X-Internal-Token": INTERNAL_TOKEN},
+    )
+
+
+# ---------- загрузка фото блюда через WebSocket ----------
+
+def _image_result_frame(
+    *,
+    request_id: str,
+    success: bool,
+    dish_id: str = "",
+    image_key: str = "",
+    error_code: str = "",
+    message: str = "",
+    payload: dict | None = None,
+) -> "ws_pb.Frame":
+    frame = ws_pb.Frame()
+    result = frame.dish_image_upload_result
+    result.request_id = request_id
+    result.dish_id = dish_id
+    result.image_key = image_key
+    result.success = success
+    result.error_code = error_code
+    result.message = message
+    if payload:
+        result.asset_id = str(payload.get("assetId") or "")
+        result.size_bytes = int(payload.get("sizeBytes") or 0)
+        result.content_type = str(payload.get("contentType") or "")
+        result.sha256 = str(payload.get("sha256") or "")
+        result.image_url = str(payload.get("imageUrl") or "")
+    return frame
+
+
+async def _forward_image_upload(point_id: str, session: UploadSession) -> dict:
+    """Send the completed temp file to restaurant-menu-service as a raw PUT."""
+    if http is None:
+        raise UploadError("gateway_not_ready", "gateway HTTP client is not ready")
+
+    url = (
+        f"{MENU_SERVICE_URL}/internal/v1/points/{quote(point_id, safe='')}"
+        f"/images/{quote(session.image_key, safe='')}"
+    )
+    headers = {
+        "X-Internal-Token": INTERNAL_TOKEN,
+        "X-Dish-Id": session.dish_id,
+        "Content-Type": session.content_type,
+    }
+    if session.expected_sha256:
+        headers["X-Content-SHA256"] = session.expected_sha256
+
+    try:
+        with open(session.path, "rb") as body:
+            response = await http.put(
+                url,
+                content=body,
+                headers=headers,
+                timeout=IMAGE_UPLOAD_TIMEOUT_SEC,
+            )
+    except httpx.HTTPError as error:
+        raise UploadError("storage_unavailable", f"menu service is unavailable: {error}") from error
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    if not response.is_success:
+        code = data.get("error_code") if isinstance(data, dict) else None
+        message = data.get("message") if isinstance(data, dict) else None
+        raise UploadError(code or "storage_unavailable", message or response.reason_phrase)
+    if not isinstance(data, dict):
+        raise UploadError("storage_unavailable", "menu service returned an unexpected body")
+    return data
+
+
+async def _receive_image_upload(conn: Conn, frame: "ws_pb.Frame") -> None:
+    if image_uploads is None:
+        await conn.send(
+            _image_result_frame(
+                request_id="",
+                success=False,
+                error_code="gateway_not_ready",
+                message="image upload is not initialized",
+            )
+        )
+        return
+
+    kind = frame.WhichOneof("body")
+    if kind == "dish_image_upload_start":
+        message = frame.dish_image_upload_start
+        try:
+            await image_uploads.start(
+                conn.point_id,
+                request_id=message.request_id,
+                dish_id=message.dish_id,
+                image_key=message.image_key,
+                content_type=message.content_type,
+                total_size=message.total_size,
+                sha256=message.sha256,
+                owner=conn.connection_id,
+            )
+        except UploadError as error:
+            await conn.send(
+                _image_result_frame(
+                    request_id=message.request_id,
+                    success=False,
+                    dish_id=message.dish_id,
+                    image_key=message.image_key,
+                    error_code=error.error_code,
+                    message=error.message,
+                )
+            )
+        return
+
+    if kind == "dish_image_chunk":
+        message = frame.dish_image_chunk
+        try:
+            await image_uploads.chunk(
+                conn.point_id,
+                request_id=message.request_id,
+                index=message.index,
+                data=message.data,
+            )
+        except UploadError as error:
+            await conn.send(
+                _image_result_frame(
+                    request_id=message.request_id,
+                    success=False,
+                    error_code=error.error_code,
+                    message=error.message,
+                )
+            )
+        return
+
+    if kind == "dish_image_upload_complete":
+        message = frame.dish_image_upload_complete
+        try:
+            payload = await image_uploads.complete(
+                conn.point_id, request_id=message.request_id
+            )
+        except UploadError as error:
+            await conn.send(
+                _image_result_frame(
+                    request_id=message.request_id,
+                    success=False,
+                    error_code=error.error_code,
+                    message=error.message,
+                )
+            )
+            return
+        await conn.send(
+            _image_result_frame(
+                request_id=message.request_id,
+                success=True,
+                payload=payload,
+            )
+        )
 
 
 # ---------- авторизация ----------
@@ -255,7 +804,7 @@ async def heartbeat() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global http
+    global http, image_uploads
     if not DEV_MODE and not INTERNAL_TOKEN:
         raise RuntimeError("INTERNAL_TOKEN обязателен, если DEV_MODE выключен")
     if not DEV_MODE and not ALLOWED_NETS:
@@ -263,15 +812,21 @@ async def lifespan(_: FastAPI):
     fleet_settings = Settings.from_env()
     fleet_settings.validate()
     http = httpx.AsyncClient(timeout=3.0)
+    image_uploads = ImageUploadManager(ImageUploadConfig.from_env(), _forward_image_upload)
     mq_task = asyncio.create_task(mq.run()) if mq.enabled else None
     hb_task = asyncio.create_task(heartbeat())
     fleet_mq = RabbitMQ(fleet_settings)
     fleet_service = FleetSyncService(
-        fleet_settings, session_factory, fleet_mq, http
+        fleet_settings,
+        session_factory,
+        fleet_mq,
+        http,
+        update_sender=send_masterdata_batch,
     )
     fleet_mq.set_handlers(
         fleet_service.ingest_masterdata,
         fleet_service.handle_gateway_event,
+        send_order_event,
     )
     app.state.fleet_settings = fleet_settings
     app.state.fleet_rabbitmq = fleet_mq
@@ -365,7 +920,7 @@ async def ws_endpoint(ws: WebSocket):
         return
     point_id = hello.point_id
 
-    conn = Conn(ws=ws, point_id=point_id)
+    conn = Conn(ws=ws, point_id=point_id, token=hello.token)
     old = connections.get(point_id)
     connections[point_id] = conn            # реестр меняем ДО закрытия старого
     try:
@@ -390,8 +945,36 @@ async def ws_endpoint(ws: WebSocket):
                 case "ping":
                     await conn.send(pong_frame())
                 case "outbox_ready":
-                    # данные точка пошлёт по REST сама (TrySync); тут только сигнал вверх
                     await emit(outbox_ready_event(point_id, frame.outbox_ready.count))
+                case "outbox_batch":
+                    await _receive_outbox_batch(conn, frame.outbox_batch)
+                case "masterdata_batch_ack":
+                    _acknowledge_masterdata(conn, frame.masterdata_batch_ack)
+                case "menu_request" | "place_online_order" | "get_order_status":
+                    await _receive_business_request(conn, frame)
+                case "menu_snapshot":
+                    await _receive_menu_snapshot(conn, frame)
+                case "dish_image_upload_start" | "dish_image_chunk" | "dish_image_upload_complete":
+                    await _receive_image_upload(conn, frame)
+                case "order_event_ack":
+                    ack = frame.order_event_ack
+                    pending = conn.pending_order_acks.get(ack.event_id)
+                    if pending is None or pending.done():
+                        log.info(
+                            "point=%s unexpected order event ack=%s accepted=%s",
+                            point_id,
+                            ack.event_id,
+                            ack.accepted,
+                        )
+                    else:
+                        if not ack.accepted:
+                            log.warning(
+                                "point=%s rejected order event=%s code=%s",
+                                point_id,
+                                ack.event_id,
+                                ack.error_code,
+                            )
+                        pending.set_result(bool(ack.accepted))
                 case _:
                     await conn.send(error_frame(ws_pb.ERROR_CODE_BAD_MESSAGE, "неподдерживаемый кадр"))
     except WebSocketDisconnect:
@@ -405,6 +988,16 @@ async def ws_endpoint(ws: WebSocket):
             del connections[point_id]
             log.info("point=%s offline", point_id)
             await emit(offline_event(point_id))
+        for pending in conn.pending_masterdata_acks.values():
+            if not pending.done():
+                pending.set_exception(ConnectionError("point WebSocket disconnected"))
+        for pending in conn.pending_order_acks.values():
+            if not pending.done():
+                pending.set_result(False)
+        if image_uploads is not None:
+            removed = image_uploads.discard_all(point_id, owner=conn.connection_id)
+            if removed:
+                log.info("point=%s discarded %d unfinished image upload(s)", point_id, removed)
 
 
 # ---------- внутренний API (для Fleet Sync; JSON — запасной путь, основной — RabbitMQ) ----------

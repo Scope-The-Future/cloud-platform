@@ -12,3 +12,7 @@ class BrokerUnavailable(Exception):
 
 class InvalidMasterdata(Exception):
     pass
+
+
+class PermanentDeliveryError(Exception):
+    pass

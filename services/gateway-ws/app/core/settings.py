@@ -19,11 +19,7 @@ class Settings:
     push_secret: str
     allowed_point_nets: tuple[Network, ...]
     gateway_urls: dict[str, str]
-    point_sync_port: int
-    point_sync_scheme: str
-    point_sync_path: str
     dev_mode: bool
-    max_outbox_body_bytes: int
     max_outbox_events: int
     retention_days: int
     worker_interval_seconds: float
@@ -59,11 +55,7 @@ class Settings:
             push_secret=os.getenv("PUSH_SECRET", ""),
             allowed_point_nets=networks,
             gateway_urls=gateway_urls,
-            point_sync_port=int(os.getenv("POINT_SYNC_PORT", "8080")),
-            point_sync_scheme=os.getenv("POINT_SYNC_SCHEME", "http"),
-            point_sync_path=os.getenv("POINT_SYNC_PATH", "/sync/v1/updates"),
             dev_mode=os.getenv("DEV_MODE", "0") == "1",
-            max_outbox_body_bytes=int(os.getenv("MAX_OUTBOX_BODY_BYTES", "1048576")),
             max_outbox_events=int(os.getenv("MAX_OUTBOX_EVENTS", "100")),
             retention_days=int(os.getenv("RETENTION_DAYS", "30")),
             worker_interval_seconds=float(os.getenv("WORKER_INTERVAL_SECONDS", "1")),
@@ -82,13 +74,7 @@ class Settings:
             raise RuntimeError("ALLOWED_POINT_NETS is required unless DEV_MODE=1")
         if not self.dev_mode and len(self.push_secret.encode("utf-8")) < 32:
             raise RuntimeError("PUSH_SECRET must contain at least 32 bytes")
-        if self.point_sync_scheme not in {"http", "https"}:
-            raise RuntimeError("POINT_SYNC_SCHEME must be http or https")
-        if not self.point_sync_path.startswith("/"):
-            raise RuntimeError("POINT_SYNC_PATH must start with /")
-        if self.point_sync_port < 1 or self.point_sync_port > 65535:
-            raise RuntimeError("POINT_SYNC_PORT must be between 1 and 65535")
-        if self.max_outbox_body_bytes <= 0 or self.max_outbox_events <= 0:
+        if self.max_outbox_events <= 0:
             raise RuntimeError("outbox size limits must be positive")
         if self.retention_days <= 0:
             raise RuntimeError("RETENTION_DAYS must be positive")

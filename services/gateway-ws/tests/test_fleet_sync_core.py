@@ -111,25 +111,17 @@ class GatewayDeliveryFixTests(IsolatedAsyncioTestCase):
         self.assertFalse(updated)
         self.assertTrue(point.is_online)
 
-    async def test_non_object_point_response_is_recorded_for_retry(self) -> None:
-        class Response:
-            def raise_for_status(self) -> None:
-                return None
-
-            def json(self) -> list[object]:
-                return []
-
-        class HttpClient:
-            async def post(self, *_args: object, **_kwargs: object) -> Response:
-                return Response()
+    async def test_invalid_protobuf_ack_is_recorded_for_retry(self) -> None:
+        async def send_updates(
+            _point_id: UUID,
+            _updates: list[PointUpdate],
+        ) -> dict[int, tuple[str, str | None]]:
+            return {}
 
         settings = SimpleNamespace(
-            point_sync_scheme="http",
-            point_sync_port=8080,
-            point_sync_path="/sync/v1/updates",
             push_secret="test-secret",
         )
-        service = FleetSyncService(settings, None, None, HttpClient())
+        service = FleetSyncService(settings, None, None, None, send_updates)
         service._record_delivery_failure = AsyncMock()
         point_id = UUID("a7a5a58e-08d1-4b79-9f4f-c2024b09a9fd")
         point = Point(point_id=point_id, vpn_ip="10.8.0.15")
