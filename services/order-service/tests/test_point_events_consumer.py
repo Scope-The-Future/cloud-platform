@@ -63,6 +63,19 @@ def test_camel_case_point_event_is_supported() -> None:
     assert payload["status"] == "Cooking"
 
 
+def test_cancelled_event_without_status_maps_to_cancelled() -> None:
+    order_id = str(uuid4())
+    payload = build_payload(
+        routing_key="point.order.cancelled",
+        message_id="event-3",
+        headers={"point_id": "point-1"},
+        body={"order_id": order_id, "reason": "guest"},
+    )
+    assert payload["status"] == "cancelled"
+    assert payload["reason"] == "guest"
+    assert payload["event_type"] == "order.cancelled"
+
+
 def test_local_enum_names_are_normalized() -> None:
     from app.core.service import normalize_point_status
 

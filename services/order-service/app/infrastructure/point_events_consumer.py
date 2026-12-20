@@ -34,6 +34,16 @@ RABBITMQ_URL = os.getenv(
 QUEUE_NAME = os.getenv("POINT_EVENTS_QUEUE", "order-service.point-events")
 CONSUMER_ENABLED = os.getenv("POINT_EVENTS_CONSUMER", "1") == "1"
 
+# Events whose name already encodes the target status.
+CANCEL_EVENT_TYPES = frozenset(
+    {
+        "order.cancelled",
+        "order.canceled",
+        "order_cancelled",
+        "order_canceled",
+    }
+)
+
 _task: asyncio.Task[None] | None = None
 
 
@@ -57,9 +67,14 @@ def build_payload(
     if not order_id and isinstance(body.get("order"), dict):
         order = body["order"]
         order_id = order.get("order_id") or order.get("orderId") or order.get("id")
+    event_type = routing_key.removeprefix("point.")
     status = body.get("status")
     if status is None:
         status = body.get("newStatus") or body.get("new_status")
+    if not status and event_type in CANCEL_EVENT_TYPES:
+        # ``order.cancelled`` from the point carries no status field: the
+        # event name itself is the target state.
+        status = "cancelled"
     return {
         "event_id": message_id or str(body.get("event_id") or ""),
         "point_id": point_id,
@@ -68,7 +83,7 @@ def build_payload(
         "reason": body.get("reason")
         or body.get("cancelReason")
         or body.get("cancel_reason"),
-        "event_type": routing_key.removeprefix("point."),
+        "event_type": event_type,
     }
 
 
