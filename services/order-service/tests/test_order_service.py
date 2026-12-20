@@ -205,6 +205,48 @@ async def test_point_event_accepts_local_status_names(
 
 
 @pytest.mark.asyncio
+async def test_cancelled_outbox_notifies_point(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = []
+    order_id = uuid4()
+    order = SimpleNamespace(
+        id=order_id,
+        guest_id="guest-1",
+        point_id="point-1",
+        status="new",
+        payment_status="pending",
+        total=Decimal("100.00"),
+        currency="RUB",
+        cancel_reason=None,
+        updated_at=None,
+        table_number=None,
+        covers=None,
+        pay_deadline=now(),
+        confirm_deadline=None,
+        created_at=now(),
+        items=[],
+    )
+
+    class Repository:
+        async def get_for_update(self, _: object):
+            return order
+
+        async def add_history(self, *_: object) -> None:
+            return None
+
+        async def add_outbox(self, message):
+            captured.append(message)
+
+    service = OrderService(FakeSession())
+    service._repository = Repository()
+    await service.cancel_order(order_id, "guest-1")
+    assert captured[0].exchange == "platform.orders"
+    assert captured[0].routing_key == "point.order.cancelled"
+    assert captured[0].body["event_type"] == "order.cancelled"
+    assert captured[0].body["payload"] == {"order_id": str(order_id), "reason": "guest"}
+    assert order.status == "closed_cancelled"
+
+
+@pytest.mark.asyncio
 async def test_fetch_menu_accepts_local_dto_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

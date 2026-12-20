@@ -518,6 +518,7 @@ class OrderService:
                 refund = (order.id, order.total, order.currency)
             order.updated_at = now()
             await self._repository.add_history(order, "guest")
+            await self._add_cancelled_outbox(order)
             await self._session.flush()
         if refund:
             await self._request_refund(*refund)
@@ -825,6 +826,27 @@ class OrderService:
                 exchange="platform.orders",
                 routing_key="point.order.paid",
                 message_id=str(order.id),
+                body=body,
+            )
+        )
+
+    async def _add_cancelled_outbox(self, order: OnlineOrder) -> None:
+        body = {
+            "kind": "online_order",
+            "version": 2,
+            "point_id": order.point_id,
+            "event_type": "order.cancelled",
+            "payload": {
+                "order_id": str(order.id),
+                "reason": order.cancel_reason or "guest",
+            },
+        }
+        await self._repository.add_outbox(
+            OrderOutbox(
+                order_id=order.id,
+                exchange="platform.orders",
+                routing_key="point.order.cancelled",
+                message_id=f"{order.id}:cancelled",
                 body=body,
             )
         )
