@@ -24,7 +24,7 @@ TOKEN = os.getenv("TEST_TOKEN", "dev")
 
 def hello_bytes() -> bytes:
     f = pb.Frame()
-    f.hello.point_id, f.hello.token, f.hello.protocol_version = POINT, TOKEN, 1
+    f.hello.point_id, f.hello.token, f.hello.protocol_version = POINT, TOKEN, 2
     return f.SerializeToString()
 
 
