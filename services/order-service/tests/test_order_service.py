@@ -166,3 +166,90 @@ async def test_timer_closes_expired_payment(monkeypatch: pytest.MonkeyPatch) -> 
     assert processed == 1
     assert order.status == "closed_cancelled"
     assert order.cancel_reason == "payment_timeout"
+
+
+@pytest.mark.asyncio
+async def test_point_event_accepts_local_status_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order_id = uuid4()
+    order = SimpleNamespace(
+        id=order_id,
+        point_id="point-1",
+        status="new",
+        payment_status="pending",
+        updated_at=None,
+        total=Decimal("100.00"),
+        currency="RUB",
+    )
+    history = []
+
+    class Repository(FakeRepository):
+        async def get_for_update(self, _: object):
+            return order
+
+        async def add_history(self, *args: object) -> None:
+            history.append(args)
+
+    monkeypatch.setattr(service_module, "OrderRepository", Repository)
+    await OrderService(FakeSession()).handle_point_event(
+        {
+            "event_id": "event-1",
+            "point_id": "point-1",
+            "order_id": str(order_id),
+            "status": "Accepted",
+        }
+    )
+    assert order.status == "sent_to_kitchen"
+    assert len(history) == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_menu_accepts_local_dto_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dish_id = str(uuid4())
+
+    class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "acceptsOnlineOrders": True,
+                "dishes": [
+                    {
+                        "dishId": dish_id,
+                        "basePrice": "350.00",
+                        "canDeliver": True,
+                        "isAvailable": True,
+                        "modifierOptions": [
+                            {"optionId": "option-1", "priceDelta": "20.00"}
+                        ],
+                    }
+                ],
+            }
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def get(self, *_: object, **__: object) -> FakeResponse:
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        service_module.httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: FakeClient(),
+    )
+    menu = await OrderService(FakeSession())._fetch_menu("point-1")
+    assert menu["accepts_online_orders"] is True
+    item = menu["items"][dish_id]
+    assert item["base_price"] == "350.00"
+    assert item["can_deliver"] is True
+    assert item["modifier_options"][0]["price_delta"] == "20.00"

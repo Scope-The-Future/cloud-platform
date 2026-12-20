@@ -45,13 +45,29 @@ def build_payload(
     body: dict[str, Any],
 ) -> dict[str, Any]:
     """Turn a gateway ``platform.events`` message into a point event."""
-    point_id = str((headers or {}).get("point_id") or body.get("point_id") or "")
+    header_map = headers or {}
+    point_id = str(
+        header_map.get("point_id")
+        or header_map.get("pointId")
+        or body.get("point_id")
+        or body.get("pointId")
+        or ""
+    )
+    order_id = body.get("order_id") or body.get("orderId")
+    if not order_id and isinstance(body.get("order"), dict):
+        order = body["order"]
+        order_id = order.get("order_id") or order.get("orderId") or order.get("id")
+    status = body.get("status")
+    if status is None:
+        status = body.get("newStatus") or body.get("new_status")
     return {
         "event_id": message_id or str(body.get("event_id") or ""),
         "point_id": point_id,
-        "order_id": str(body.get("order_id") or body.get("orderId") or ""),
-        "status": str(body.get("status") or ""),
-        "reason": body.get("reason"),
+        "order_id": str(order_id or ""),
+        "status": str(status or ""),
+        "reason": body.get("reason")
+        or body.get("cancelReason")
+        or body.get("cancel_reason"),
         "event_type": routing_key.removeprefix("point."),
     }
 

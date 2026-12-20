@@ -40,8 +40,83 @@ INTERNAL_TOKEN = os.getenv("INTERNAL_TOKEN", "")
 POINT_STATUS_ALIASES: dict[str, str] = {
     "accepted": "sent_to_kitchen",
     "new_order": "sent_to_kitchen",
+    "inprogress": "cooking",
+    "in_progress": "cooking",
+    "canceled": "cancelled",
 }
 POINT_PAYMENT_STATUSES = frozenset({"paid"})
+
+
+def normalize_point_status(value: Any) -> str:
+    """Translate local/app enum names (for example ``Accepted``) to cloud ones."""
+    key = str(value or "").strip().lower().replace(" ", "_").replace("-", "_")
+    return POINT_STATUS_ALIASES.get(key, key)
+
+
+def _first_present(raw: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in raw and raw[key] is not None:
+            return raw[key]
+    return None
+
+
+def normalize_menu_item(raw: dict[str, Any]) -> dict[str, Any]:
+    """Accept both cloud snake_case and local-app camelCase menu items."""
+    item = dict(raw)
+    dish_id = _first_present(raw, "dish_id", "dishId", "id")
+    if dish_id is not None:
+        item["dish_id"] = str(dish_id)
+        item.setdefault("id", str(dish_id))
+
+    availability = raw.get("availability")
+    if not isinstance(availability, dict):
+        availability = {}
+
+    for canonical, aliases in (
+        ("can_deliver", ("can_deliver", "canDeliver")),
+        ("stop_list", ("stop_list", "stopList")),
+        ("is_available", ("is_available", "isAvailable")),
+    ):
+        value = _first_present(raw, *aliases)
+        if value is None:
+            value = _first_present(availability, *aliases)
+        if value is not None and canonical not in item:
+            item[canonical] = value
+
+    base_price = _first_present(raw, "base_price", "basePrice", "price")
+    if base_price is not None and "base_price" not in item:
+        item["base_price"] = base_price
+    local_price = _first_present(raw, "local_price", "localPrice")
+    if local_price is None:
+        local_price = _first_present(
+            availability, "local_price", "localPrice"
+        )
+    if local_price is None and "price" in raw:
+        local_price = raw["price"]
+    if local_price is not None and "local_price" not in item:
+        item["local_price"] = local_price
+
+    modifiers = _first_present(raw, "modifier_options", "modifierOptions")
+    if isinstance(modifiers, list):
+        normalized_modifiers: list[dict[str, Any]] = []
+        for modifier in modifiers:
+            if not isinstance(modifier, dict):
+                continue
+            option = dict(modifier)
+            option_id = _first_present(
+                modifier, "id", "option_id", "optionId"
+            )
+            if option_id is not None:
+                option["id"] = str(option_id)
+                option.setdefault("option_id", str(option_id))
+            price_delta = _first_present(
+                modifier, "price_delta", "priceDelta"
+            )
+            if price_delta is not None:
+                option["price_delta"] = price_delta
+            normalized_modifiers.append(option)
+        item["modifier_options"] = normalized_modifiers
+    return item
 
 DEV_MENU: dict[str, dict[str, Any]] = {
     "dish-1": {
@@ -555,17 +630,14 @@ class OrderService:
                 "cancelled": 6,
                 "closed_cancelled": 7,
             }
-            reported_status = str(payload["status"])
+            reported_status = normalize_point_status(payload["status"])
             if reported_status in POINT_PAYMENT_STATUSES:
                 if order.payment_status != "paid":
                     order.payment_status = "paid"
                     order.updated_at = now()
                     await self._repository.add_history(order, "point", event_id)
                 return
-            next_status = POINT_STATUS_ALIASES.get(
-                reported_status,
-                reported_status,
-            )
+            next_status = reported_status
             if next_status not in rank:
                 return
             if rank[next_status] <= rank.get(order.status, -1):
@@ -577,7 +649,12 @@ class OrderService:
                 return
             order.status = next_status
             if next_status == "cancelled":
-                reason = str(payload.get("reason") or "")
+                reason = str(
+                    payload.get("reason")
+                    or payload.get("cancelReason")
+                    or payload.get("cancel_reason")
+                    or ""
+                )
                 order.cancel_reason = (
                     reason
                     if reason in {"stop_list", "out_of_ingredients"}
@@ -681,15 +758,31 @@ class OrderService:
             )
         else:
             items_payload = []
-        items = {
-            str(item.get("dish_id") or item.get("id")): item
-            for item in items_payload
-            if isinstance(item, dict)
-        }
+        if isinstance(items_payload, dict):
+            raw_items = list(items_payload.values())
+        else:
+            raw_items = items_payload
+        items: dict[str, dict[str, Any]] = {}
+        for raw_item in raw_items:
+            if not isinstance(raw_item, dict):
+                continue
+            normalized = normalize_menu_item(raw_item)
+            key = str(
+                normalized.get("dish_id") or normalized.get("id") or ""
+            )
+            if key:
+                items[key] = normalized
+        accepts_online_orders = True
+        if isinstance(payload, dict):
+            value = _first_present(
+                payload,
+                "accepts_online_orders",
+                "acceptsOnlineOrders",
+            )
+            if value is not None:
+                accepts_online_orders = bool(value)
         return {
-            "accepts_online_orders": payload.get("accepts_online_orders", True)
-            if isinstance(payload, dict)
-            else True,
+            "accepts_online_orders": accepts_online_orders,
             "items": items,
         }
 

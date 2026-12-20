@@ -40,8 +40,8 @@ class RestaurantCreateOrderItemRequest(BaseModel):
         validation_alias=AliasChoices("menuItemId", "menu_item_id"),
     )
     qty: int = Field(gt=0, le=1000)
-    course: int | None = None
-    seat: int | None = None
+    course: int | None = Field(default=None, ge=1, le=20)
+    seat: int | None = Field(default=None, ge=1, le=1000)
     notes: str | None = Field(default=None, max_length=1000)
 
 
@@ -56,7 +56,7 @@ class RestaurantCreateOrderRequest(BaseModel):
         default=None,
         validation_alias=AliasChoices("tableNumber", "table_number"),
     )
-    covers: int | None = None
+    covers: int | None = Field(default=None, ge=1, le=1000)
     items: list[RestaurantCreateOrderItemRequest] = Field(min_length=1, max_length=100)
 
 

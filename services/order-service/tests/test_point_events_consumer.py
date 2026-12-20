@@ -48,3 +48,26 @@ def test_validate_payload_rejects_missing_fields() -> None:
 def test_point_status_vocabulary_is_translated() -> None:
     assert POINT_STATUS_ALIASES["accepted"] == "sent_to_kitchen"
     assert "paid" in POINT_PAYMENT_STATUSES
+
+
+def test_camel_case_point_event_is_supported() -> None:
+    order_id = str(uuid4())
+    payload = build_payload(
+        routing_key="point.order.status_changed",
+        message_id="event-2",
+        headers={"pointId": "point-1"},
+        body={"orderId": order_id, "newStatus": "Cooking"},
+    )
+    assert payload["point_id"] == "point-1"
+    assert payload["order_id"] == order_id
+    assert payload["status"] == "Cooking"
+
+
+def test_local_enum_names_are_normalized() -> None:
+    from app.core.service import normalize_point_status
+
+    assert normalize_point_status("Accepted") == "sent_to_kitchen"
+    assert normalize_point_status("InProgress") == "cooking"
+    assert normalize_point_status("Cooking") == "cooking"
+    assert normalize_point_status("Paid") == "paid"
+    assert normalize_point_status("Cancelled") == "cancelled"
