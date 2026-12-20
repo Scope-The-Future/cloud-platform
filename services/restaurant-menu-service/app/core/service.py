@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.core.errors import ApiError
 from app.core.keys import build_object_key
 from app.core.validation import validate_image_bytes
+from app.infrastructure.cache import MenuCache
 from app.infrastructure.repositories import MenuImageRepository
 from app.infrastructure.storage import Storage
 
@@ -26,11 +27,13 @@ class ImageService:
         *,
         catalog_id: str = settings.catalog_id,
         bucket: str = settings.minio_bucket,
+        cache: MenuCache | None = None,
     ) -> None:
         self._storage = storage
         self._repository = repository
         self._catalog_id = catalog_id
         self._bucket = bucket
+        self._cache = cache
 
     async def store(
         self,
@@ -87,6 +90,9 @@ class ImageService:
         if previous_key and previous_key != object_key:
             await self._safe_delete(previous_key, warning="replaced")
 
+        # Cached menus contain presigned URLs for the previous object key.
+        await self._invalidate_menu(point_id)
+
         return {
             "assetId": str(asset_id),
             "imageKey": image_key,
@@ -114,7 +120,12 @@ class ImageService:
         if row is None:
             raise ApiError(404, "asset_not_found", "Image is not registered for this point")
         await self._safe_delete(row.object_key, warning="deleted")
+        await self._invalidate_menu(point_id)
         return {"imageKey": row.image_key, "deleted": True}
+
+    async def _invalidate_menu(self, point_id: uuid.UUID) -> None:
+        if self._cache is not None:
+            await self._cache.invalidate(point_id)
 
     async def resolve(
         self,

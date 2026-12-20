@@ -14,3 +14,6 @@ os.environ.setdefault("INTERNAL_TOKEN", "test-internal-token")
 os.environ.setdefault("MINIO_ACCESS_KEY", "test-access-key")
 os.environ.setdefault("MINIO_SECRET_KEY", "test-secret-key")
 os.environ.setdefault("MINIO_MAX_UPLOAD_BYTES", "1024")
+# Tests must not depend on a running Redis; cache behaviour is covered with
+# in-memory fakes.
+os.environ.setdefault("REDIS_URL", "")

@@ -37,6 +37,8 @@ gateway-ws -> Точка: DishImageUploadResult(...)
 | `GET` | `/internal/v1/points/{point_id}/images/{image_key}` | метаданные + presigned URL |
 | `POST` | `/internal/v1/menu/assets/resolve` | батч по `pointId` + `imageKeys` (до 200), возвращает `urls` и `missing` |
 | `DELETE` | `/internal/v1/points/{point_id}/images/{image_key}` | удалить привязку и объект |
+| `PUT` | `/internal/v1/points/{point_id}/menu` | сохранить `MenuSnapshot` точки |
+| `GET` | `/api/v1/points/{point_id}/menu` | меню точки с presigned `image_url` |
 | `GET` | `/healthz` | liveness |
 | `GET` | `/readyz` | Postgres + MinIO bucket |
 
@@ -61,9 +63,21 @@ gateway-ws -> Точка: DishImageUploadResult(...)
 | `MINIO_PRESIGN_TTL_SECONDS` | `900` | 60..3600 |
 | `MINIO_MAX_UPLOAD_BYTES` | `10485760` | должен совпадать с лимитом шлюза |
 | `MENU_CATALOG_ID` | UUID по умолчанию | каталог, в который пишутся объекты |
+| `REDIS_URL` | — | `redis://redis:6379/0`; пусто — кэш меню выключен |
+| `MENU_CACHE_TTL_SECONDS` | `300` | 1..3600; фактический TTL не больше presign TTL с запасом |
 
 Presigned URL подписывается **публичным** клиентом с `addressing_style=path`.
 Если подписать внутренним адресом `minio:9000`, ссылка не откроется снаружи.
+
+## Кэш меню в Redis
+
+`GET /api/v1/points/{point_id}/menu` кэшируется в Redis по ключу
+`restaurant-menu:point:{point_id}`. Хранится готовый ответ вместе с
+presigned URL; TTL ограничен так, чтобы ссылка в кэше не истекала раньше
+записи. Кэш инвалидируется при сохранении нового `MenuSnapshot` и при
+загрузке, замене или удалении фото блюда. Если Redis недоступен, сервис
+работает напрямую с PostgreSQL (fail-open); при пустом `REDIS_URL` кэш
+выключен.
 
 ## Запуск
 
@@ -80,9 +94,10 @@ Dockerfile делает `alembic upgrade head` сам.
 python -m pytest -q
 ```
 
-Тесты не требуют Postgres и MinIO: storage и repository подменяются
-in-memory реализациями, проверяются валидация magic bytes, лимиты,
-идемпотентная замена объекта и батч-resolve.
+Тесты не требуют Postgres, MinIO и Redis: storage, repository и кэш
+подменяются in-memory реализациями, проверяются валидация magic bytes,
+лимиты, идемпотентная замена объекта, батч-resolve, кэширование меню,
+инвалидация и fail-open при недоступном Redis.
 
 ## Ограничения MVP
 

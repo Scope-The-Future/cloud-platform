@@ -17,6 +17,7 @@ from app.core.config import settings
 from app.core.errors import ApiError
 from app.core.keys import validate_image_key
 from app.core.service import ImageService
+from app.infrastructure.cache import MenuCache
 from app.infrastructure.repositories import PointMenuRepository
 from app.db.models import PointMenu
 
@@ -154,8 +155,13 @@ def _summary(row: PointMenu, items: int, stored: bool) -> dict[str, Any]:
 
 
 class MenuService:
-    def __init__(self, repository: PointMenuRepository) -> None:
+    def __init__(
+        self,
+        repository: PointMenuRepository,
+        cache: MenuCache | None = None,
+    ) -> None:
         self._repository = repository
+        self._cache = cache
 
     async def store(
         self,
@@ -188,6 +194,7 @@ class MenuService:
             accepts_online_orders=normalized["accepts_online_orders"],
             payload=normalized,
         )
+        await self._invalidate(point_id)
         return _summary(row, len(normalized["items"]), stored=True)
 
     async def get(
@@ -197,6 +204,11 @@ class MenuService:
         point_id: uuid.UUID,
         image_service: ImageService,
     ) -> dict[str, Any]:
+        if self._cache is not None:
+            cached = await self._cache.get(point_id)
+            if cached is not None:
+                return cached
+
         row = await self._repository.get(session, point_id)
         if row is None:
             raise ApiError(404, "menu_not_found", "Menu is not registered for this point")
@@ -235,10 +247,17 @@ class MenuService:
                 item["image_url_expires_at"] = expires_at
 
         payload["items"] = items
-        return {
+        response = {
             "point_id": str(row.point_id),
             "version": row.version,
             "accepts_online_orders": row.accepts_online_orders,
             "updated_at": _iso(row.updated_at),
             "items": items,
         }
+        if self._cache is not None:
+            await self._cache.set(point_id, response)
+        return response
+
+    async def _invalidate(self, point_id: uuid.UUID) -> None:
+        if self._cache is not None:
+            await self._cache.invalidate(point_id)

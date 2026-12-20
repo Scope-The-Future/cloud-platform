@@ -17,6 +17,7 @@ from app.core.keys import validate_image_key
 from app.core.menu import MenuService
 from app.core.service import ImageService
 from app.db.database import get_database_session
+from app.infrastructure.cache import get_menu_cache
 from app.infrastructure.repositories import (
     MenuImageRepository,
     PointMenuRepository,
@@ -28,12 +29,12 @@ router = APIRouter()
 
 @lru_cache(maxsize=1)
 def get_image_service() -> ImageService:
-    return ImageService(Storage(), MenuImageRepository())
+    return ImageService(Storage(), MenuImageRepository(), cache=get_menu_cache())
 
 
 @lru_cache(maxsize=1)
 def get_menu_service() -> MenuService:
-    return MenuService(PointMenuRepository())
+    return MenuService(PointMenuRepository(), get_menu_cache())
 
 
 class ResolveRequest(BaseModel):

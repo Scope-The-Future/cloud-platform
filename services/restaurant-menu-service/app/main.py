@@ -14,6 +14,7 @@ from .api.routes import router
 from .core.config import settings
 from .core.errors import ApiError
 from .db.database import dispose_database, engine
+from .infrastructure.cache import close_menu_cache
 from .infrastructure.storage import Storage
 
 
@@ -28,6 +29,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await close_menu_cache()
         await dispose_database()
 
 

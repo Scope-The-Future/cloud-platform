@@ -21,6 +21,8 @@ class Settings:
     presign_ttl_seconds: int
     max_upload_bytes: int
     catalog_id: str
+    redis_url: str
+    menu_cache_ttl_seconds: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -41,6 +43,8 @@ class Settings:
             presign_ttl_seconds=int(os.getenv("MINIO_PRESIGN_TTL_SECONDS", "900")),
             max_upload_bytes=int(os.getenv("MINIO_MAX_UPLOAD_BYTES", str(10 * 1024 * 1024))),
             catalog_id=os.getenv("MENU_CATALOG_ID", DEFAULT_CATALOG_ID),
+            redis_url=os.getenv("REDIS_URL", ""),
+            menu_cache_ttl_seconds=int(os.getenv("MENU_CACHE_TTL_SECONDS", "300")),
         )
 
     def validate(self) -> None:
@@ -52,6 +56,8 @@ class Settings:
             raise RuntimeError("MINIO_PRESIGN_TTL_SECONDS must be between 60 and 3600")
         if not 1 <= self.max_upload_bytes <= 64 * 1024 * 1024:
             raise RuntimeError("MINIO_MAX_UPLOAD_BYTES must be between 1 and 64 MiB")
+        if not 1 <= self.menu_cache_ttl_seconds <= 3600:
+            raise RuntimeError("MENU_CACHE_TTL_SECONDS must be between 1 and 3600")
         try:
             UUID(self.catalog_id)
         except ValueError as error:
