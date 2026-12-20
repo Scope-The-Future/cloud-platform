@@ -8,7 +8,11 @@ import sys
 from pathlib import Path
 
 import httpx
-import websockets
+
+try:
+    import websockets
+except ModuleNotFoundError:  # live-скрипт: пакет нужен только при запуске, не при discover
+    websockets = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -19,7 +23,7 @@ HTTP = os.getenv("HTTP_URL", "http://localhost:8080")
 HB = int(os.getenv("HEARTBEAT_SEC", "30"))
 
 
-def hello(point_id: str, token: str, version: int = 1) -> bytes:
+def hello(point_id: str, token: str, version: int = 2) -> bytes:
     f = pb.Frame()
     f.hello.point_id, f.hello.token, f.hello.protocol_version = point_id, token, version
     return f.SerializeToString()
@@ -41,7 +45,7 @@ def pong_bytes() -> bytes:
     return f.SerializeToString()
 
 
-async def connect(point_id: str, token: str, version: int = 1):
+async def connect(point_id: str, token: str, version: int = 2):
     ws = await websockets.connect(URL)
     await ws.send(hello(point_id, token, version))
     return ws, parse(await ws.recv())
@@ -58,6 +62,8 @@ async def recv(ws, timeout: float = 5.0) -> pb.Frame:
 
 
 async def main():
+    if websockets is None:
+        raise SystemExit("нужен пакет websockets: pip install websockets")
     ws, r = await connect("point-1", "wrong")
     assert r.error.code == pb.ERROR_CODE_AUTH_FAILED, r
     print("OK: плохой токен -> AUTH_FAILED")
@@ -106,4 +112,5 @@ async def main():
     print("OK: heartbeat ping/pong")
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

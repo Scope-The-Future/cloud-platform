@@ -29,6 +29,7 @@ async def receive_outbox(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> OutboxResponse:
+    """HTTP outbox endpoint kept for point applications on protocol v1."""
     settings = request.app.state.fleet_settings
     content_length = request.headers.get("content-length")
     if content_length is not None:

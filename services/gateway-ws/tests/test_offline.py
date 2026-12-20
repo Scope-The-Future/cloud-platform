@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import types
+from datetime import datetime, timezone
 
 os.environ.update(DEV_MODE="0", INTERNAL_TOKEN="x", HEARTBEAT_SEC="1000", RABBITMQ_HOST="")
 os.environ["TOKENS_JSON"] = json.dumps({"p1": hashlib.sha256(b"good").hexdigest()})
@@ -96,7 +97,7 @@ class FakeMq:
         return True
 
 
-def hello(pid, token, version=1) -> bytes:
+def hello(pid, token, version=2) -> bytes:
     f = ws_pb.Frame()
     f.hello.point_id, f.hello.token, f.hello.protocol_version = pid, token, version
     return f.SerializeToString()
@@ -121,7 +122,7 @@ async def handler_tests():
     kinds = lambda: [e.WhichOneof("event") for e in fake.events]
 
     for first, code in ((hello("p1", "bad"), ws_pb.ERROR_CODE_AUTH_FAILED),
-                        (hello("p1", "good", version=2), ws_pb.ERROR_CODE_UNSUPPORTED_VERSION),
+                        (hello("p1", "good", version=3), ws_pb.ERROR_CODE_UNSUPPORTED_VERSION),
                         (hello("", "good"), ws_pb.ERROR_CODE_AUTH_FAILED),
                         (hello("p-unknown", "good"), ws_pb.ERROR_CODE_AUTH_FAILED),
                         (simple("ping"), ws_pb.ERROR_CODE_BAD_MESSAGE),
@@ -133,6 +134,26 @@ async def handler_tests():
         assert last(ws).error.code == code and ws.closed == 1008, (first, last(ws))
     assert not main.connections and not fake.events
     print("OK: рукопожатие — все отказы дают нужный ErrorCode и закрытие 1008")
+
+    # Protocol v1 is still accepted for local-app, but v2-only frames are not sent.
+    ws = FakeWS()
+    ws.push(hello("p1", "good", version=1))
+    task = asyncio.create_task(main.ws_endpoint(ws))
+    await tick()
+    assert ws_pb.Frame.FromString(ws.sent[0]).WhichOneof("body") == "hello_ok"
+    assert main.connections["p1"].protocol_version == 1
+    sent_before = len(ws.sent)
+    try:
+        await main.send_masterdata_batch("p1", [])
+    except ConnectionError:
+        pass
+    else:
+        raise AssertionError("protocol v1 must not receive MasterdataBatch")
+    assert len(ws.sent) == sent_before
+    ws.push(DISCONNECT); await tick()
+    assert task.done() and not main.connections
+    fake.events.clear()
+    print("OK: protocol v1 подключается, v2-кадры ему не отправляются")
 
     ws = FakeWS()
     ws.push(hello("p1", "good"))
@@ -155,6 +176,27 @@ async def handler_tests():
         assert last(ws).error.code == ws_pb.ERROR_CODE_BAD_MESSAGE, bad
     assert not task.done()                                        # соединение пережило плохие кадры
 
+    update = types.SimpleNamespace(
+        update_id=88,
+        kind="rights",
+        priority=0,
+        version=3,
+        created_at=datetime.now(timezone.utc),
+        payload={"enabled": True},
+    )
+    delivery = asyncio.create_task(main.send_masterdata_batch("p1", [update]))
+    await tick()
+    sent_batch = last(ws).masterdata_batch
+    assert sent_batch.updates[0].update_id == 88 and sent_batch.updates[0].payload.fields["enabled"].bool_value
+    ack = ws_pb.Frame()
+    ack.masterdata_batch_ack.batch_id = sent_batch.batch_id
+    result = ack.masterdata_batch_ack.results.add()
+    result.update_id = 88
+    result.status = ws_pb.MASTERDATA_UPDATE_STATUS_APPLIED
+    ws.push(ack.SerializeToString())
+    await tick()
+    assert await delivery == {88: ("applied", None)}
+
     assert await main.deliver_notice("p1", "master_data", 5, "n1") == {"delivered": True}
     u = last(ws).update_available
     assert (u.kind, u.version, u.notice_id) == ("master_data", 5, "n1") and u.HasField("version")
@@ -164,7 +206,7 @@ async def handler_tests():
     ws.push(DISCONNECT); await tick()
     assert task.done() and kinds()[-1] == "point_offline" and not main.connections
     assert await main.deliver_notice("p1", "k", None, "n3") == {"delivered": False, "reason": "offline"}
-    print("OK: сессия — ping/pong, outbox_ready, плохие кадры, update_available, offline")
+    print("OK: сессия — protobuf updates + ack, ping/pong, outbox_ready, update_available, offline")
 
     fake.events.clear()
     a, b = FakeWS(), FakeWS()
@@ -182,6 +224,55 @@ async def handler_tests():
     main.mq = Down()
     await main.emit(main.online_event("p1"))                      # не должно падать
     print("OK: брокер недоступен — emit не падает")
+
+
+async def protobuf_outbox_test():
+    class EventRequest:
+        def __init__(self, *, event_id, type, occurred_at, data):
+            self.event_id = event_id
+            self.type = type
+            self.occurred_at = occurred_at
+            self.data = data
+
+    class OutboxRequest:
+        def __init__(self, *, point_id, events):
+            self.point_id = point_id
+            self.events = events
+
+    class FleetService:
+        async def receive_outbox(self, request, authorization, source_ip):
+            assert authorization == "Bearer point-token"
+            assert str(source_ip) == "10.8.0.5"
+            assert request.events[0].data == {"test": True}
+            return [types.SimpleNamespace(
+                event_id=request.events[0].event_id,
+                status="accepted",
+                error_code=None,
+            )]
+
+    main.OutboxEventRequest = EventRequest
+    main.OutboxRequest = OutboxRequest
+    main.app.state = types.SimpleNamespace(fleet_service=FleetService())
+
+    point_id = "a7a5a58e-08d1-4b79-9f4f-c2024b09a9fd"
+    event_id = "b7a5a58e-08d1-4b79-9f4f-c2024b09a9fd"
+    ws = FakeWS()
+    conn = main.Conn(ws=ws, point_id=point_id, token="point-token")
+    frame = ws_pb.Frame()
+    frame.outbox_batch.batch_id = "batch-1"
+    event = frame.outbox_batch.events.add()
+    event.event_id = event_id
+    event.type = "order.created"
+    event.occurred_at_unix_ms = 1
+    event.data.fields["test"].bool_value = True
+
+    await main._receive_outbox_batch(conn, frame.outbox_batch)
+
+    ack = last(ws).outbox_batch_ack
+    assert ack.batch_id == "batch-1" and not ack.retryable
+    assert ack.results[0].event_id == event_id
+    assert ack.results[0].status == ws_pb.OUTBOX_EVENT_STATUS_ACCEPTED
+    print("OK: protobuf outbox event is authenticated, accepted, and acknowledged")
 
 
 class Ex:
@@ -248,5 +339,6 @@ async def mq_tests():
 
 
 asyncio.run(handler_tests())
+asyncio.run(protobuf_outbox_test())
 asyncio.run(mq_tests())
 print("offline OK")
