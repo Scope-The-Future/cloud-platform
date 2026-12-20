@@ -146,3 +146,39 @@ def test_missing_menu_returns_404(client: TestClient) -> None:
     )
     assert response.status_code == 404
     assert response.json()["error_code"] == "menu_not_found"
+
+
+def test_local_menu_dto_is_normalized(client: TestClient) -> None:
+    payload = {
+        "acceptsOnlineOrders": True,
+        "dishes": [
+            {
+                "dishId": DISH_ID,
+                "name": "Борщ",
+                "basePrice": "350.00",
+                "imageKey": IMAGE_KEY,
+                "canDeliver": True,
+                "modifierGroupIds": [],
+            }
+        ],
+    }
+    response = client.put(
+        f"/internal/v1/points/{POINT_ID}/menu",
+        json={"version": 1, "payload": payload},
+        headers=TOKEN,
+    )
+    assert response.status_code == 200, response.text
+
+    response = client.get(
+        f"/api/v1/points/{POINT_ID}/menu",
+        headers=TOKEN,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    item = body["items"][0]
+    assert body["accepts_online_orders"] is True
+    assert item["dish_id"] == DISH_ID
+    assert item["base_price"] == "350.00"
+    assert item["can_deliver"] is True
+    assert item["image_key"] == IMAGE_KEY
+    assert item["image_url"].startswith("https://storage.test/")
