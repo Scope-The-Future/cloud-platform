@@ -50,6 +50,10 @@ class OutboxResult(BaseModel):
     error_code: str | None = None
 
 
+class OutboxResponse(BaseModel):
+    results: list[OutboxResult]
+
+
 class PointProvisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

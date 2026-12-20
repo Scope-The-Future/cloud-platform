@@ -25,6 +25,7 @@ class Settings:
     worker_interval_seconds: float
     gateway_reconcile_interval_seconds: float
     publish_timeout_seconds: float
+    max_outbox_body_bytes: int = 1048576
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -63,6 +64,9 @@ class Settings:
                 os.getenv("GATEWAY_RECONCILE_INTERVAL_SECONDS", "30")
             ),
             publish_timeout_seconds=float(os.getenv("PUBLISH_TIMEOUT_SECONDS", "5")),
+            max_outbox_body_bytes=int(
+                os.getenv("MAX_OUTBOX_BODY_BYTES", "1048576")
+            ),
         )
 
     def validate(self) -> None:
@@ -74,7 +78,7 @@ class Settings:
             raise RuntimeError("ALLOWED_POINT_NETS is required unless DEV_MODE=1")
         if not self.dev_mode and len(self.push_secret.encode("utf-8")) < 32:
             raise RuntimeError("PUSH_SECRET must contain at least 32 bytes")
-        if self.max_outbox_events <= 0:
+        if self.max_outbox_body_bytes <= 0 or self.max_outbox_events <= 0:
             raise RuntimeError("outbox size limits must be positive")
         if self.retention_days <= 0:
             raise RuntimeError("RETENTION_DAYS must be positive")

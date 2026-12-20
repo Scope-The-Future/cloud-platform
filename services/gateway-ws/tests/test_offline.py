@@ -122,7 +122,7 @@ async def handler_tests():
     kinds = lambda: [e.WhichOneof("event") for e in fake.events]
 
     for first, code in ((hello("p1", "bad"), ws_pb.ERROR_CODE_AUTH_FAILED),
-                        (hello("p1", "good", version=1), ws_pb.ERROR_CODE_UNSUPPORTED_VERSION),
+                        (hello("p1", "good", version=3), ws_pb.ERROR_CODE_UNSUPPORTED_VERSION),
                         (hello("", "good"), ws_pb.ERROR_CODE_AUTH_FAILED),
                         (hello("p-unknown", "good"), ws_pb.ERROR_CODE_AUTH_FAILED),
                         (simple("ping"), ws_pb.ERROR_CODE_BAD_MESSAGE),
@@ -134,6 +134,26 @@ async def handler_tests():
         assert last(ws).error.code == code and ws.closed == 1008, (first, last(ws))
     assert not main.connections and not fake.events
     print("OK: рукопожатие — все отказы дают нужный ErrorCode и закрытие 1008")
+
+    # Protocol v1 is still accepted for local-app, but v2-only frames are not sent.
+    ws = FakeWS()
+    ws.push(hello("p1", "good", version=1))
+    task = asyncio.create_task(main.ws_endpoint(ws))
+    await tick()
+    assert ws_pb.Frame.FromString(ws.sent[0]).WhichOneof("body") == "hello_ok"
+    assert main.connections["p1"].protocol_version == 1
+    sent_before = len(ws.sent)
+    try:
+        await main.send_masterdata_batch("p1", [])
+    except ConnectionError:
+        pass
+    else:
+        raise AssertionError("protocol v1 must not receive MasterdataBatch")
+    assert len(ws.sent) == sent_before
+    ws.push(DISCONNECT); await tick()
+    assert task.done() and not main.connections
+    fake.events.clear()
+    print("OK: protocol v1 подключается, v2-кадры ему не отправляются")
 
     ws = FakeWS()
     ws.push(hello("p1", "good"))

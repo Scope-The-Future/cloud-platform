@@ -75,6 +75,7 @@ ALLOWED_NETS = [ipaddress.ip_network(n.strip())
 # ALLOWED_NETS — подсеть VPN, напр. "10.8.0.0/24". Пусто = проверка выключена.
 GATEWAY_ID = os.getenv("GATEWAY_ID", socket.gethostname())
 PROTOCOL_VERSION = 2
+SUPPORTED_PROTOCOL_VERSIONS = frozenset({1, PROTOCOL_VERSION})
 MASTERDATA_ACK_TIMEOUT_SEC = 10.0
 MAX_WS_FRAME_BYTES = 65536
 
@@ -129,6 +130,10 @@ def update_frame(kind: str, version: int | None, notice_id: str) -> "ws_pb.Frame
     return f
 
 
+def is_supported_protocol_version(version: int) -> bool:
+    return version in SUPPORTED_PROTOCOL_VERSIONS
+
+
 # ---------- события вверх (Fleet Sync) ----------
 def new_event() -> "mq_pb.GatewayEvent":
     return mq_pb.GatewayEvent(gateway_id=GATEWAY_ID, ts_unix_ms=int(time.time() * 1000))
@@ -159,6 +164,7 @@ class Conn:
     ws: WebSocket
     point_id: str
     token: str
+    protocol_version: int = PROTOCOL_VERSION
     last_seen: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # один send за раз
     connection_id: str = field(default_factory=lambda: uuid4().hex)
@@ -191,6 +197,10 @@ async def send_masterdata_batch(
     conn = connections.get(str(point_id))
     if conn is None:
         raise ConnectionError(f"point {point_id} is offline")
+    if getattr(conn, "protocol_version", PROTOCOL_VERSION) < 2:
+        raise ConnectionError(
+            f"point {point_id} uses protocol v1 and cannot acknowledge masterdata"
+        )
 
     batches: list[list[PointUpdate]] = []
     current: list[PointUpdate] = []
@@ -233,6 +243,10 @@ async def send_order_event(
     conn = connections.get(point_id)
     if conn is None:
         raise ConnectionError(f"point {point_id} is offline")
+    if getattr(conn, "protocol_version", PROTOCOL_VERSION) < 2:
+        raise ConnectionError(
+            f"point {point_id} uses protocol v1 and cannot acknowledge order events"
+        )
 
     frame = ws_pb.Frame()
     event = frame.order_event
@@ -906,7 +920,7 @@ async def ws_endpoint(ws: WebSocket):
     if hello is None:
         await reject(ws, ws_pb.ERROR_CODE_BAD_MESSAGE, "ожидался бинарный кадр Frame{hello}")
         return
-    if hello.protocol_version != PROTOCOL_VERSION:
+    if not is_supported_protocol_version(hello.protocol_version):
         await reject(ws, ws_pb.ERROR_CODE_UNSUPPORTED_VERSION, f"поддерживается версия {PROTOCOL_VERSION}")
         return
     try:
@@ -920,7 +934,12 @@ async def ws_endpoint(ws: WebSocket):
         return
     point_id = hello.point_id
 
-    conn = Conn(ws=ws, point_id=point_id, token=hello.token)
+    conn = Conn(
+        ws=ws,
+        point_id=point_id,
+        token=hello.token,
+        protocol_version=hello.protocol_version,
+    )
     old = connections.get(point_id)
     connections[point_id] = conn            # реестр меняем ДО закрытия старого
     try:
