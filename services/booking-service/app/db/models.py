@@ -70,6 +70,9 @@ class Reservation(Base):
     notes: Mapped[str | None] = mapped_column(String(500))
     operation_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     request_hash: Mapped[str | None] = mapped_column(String(64))
+    # Reservation id assigned by the local point (booking-service -> gateway ->
+    # point). Used to correlate ``point.reservation.status_changed`` events.
+    point_reservation_id: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -84,6 +87,11 @@ class Reservation(Base):
             "point_id",
             "operation_id",
             name="uq_reservations_point_operation",
+        ),
+        UniqueConstraint(
+            "point_id",
+            "point_reservation_id",
+            name="uq_reservations_point_point_reservation",
         ),
         CheckConstraint(
             "duration_minutes > 0", name="reservations_duration_check"

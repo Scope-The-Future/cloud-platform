@@ -23,6 +23,11 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | `MAX_RESERVATION_HOURS` | Максимальная длительность брони | `10` |
 | `IDENTITY_JWKS_URL` / `IDENTITY_JWT_PUBLIC_KEY` | Проверка Bearer-токена identity-service вне `DEV_MODE` | пусто |
 | `IDENTITY_JWT_ALGORITHM`, `IDENTITY_JWT_AUDIENCE`, `IDENTITY_JWT_ISSUER`, `GUEST_ID_CLAIM` | Параметры проверки JWT | `RS256`, пусто, пусто, `guest_id` |
+| `GATEWAY_URL` | Базовый URL `gateway-ws` для вызовов в точку (пусто — вызовы выключены) | пусто |
+| `GATEWAY_INTERNAL_TOKEN` | Токен для `/internal/v1/*` шлюза (`X-Internal-Token`); по умолчанию `INTERNAL_TOKEN` | `INTERNAL_TOKEN` |
+| `GATEWAY_TIMEOUT_SECONDS` | Таймаут вызова шлюза | `10` |
+| `RABBITMQ_URL` | AMQP-URL `platform.events` (пусто — consumer выключен) | пусто |
+| `POINT_EVENTS_CONSUMER` | `1` — читать `point.reservation.*` из `platform.events` | `1` |
 
 В `DEV_MODE=1` гость определяется по заголовку `X-Guest-Id` или Bearer-токену;
 вне dev-режима нужен подписанный JWT identity-service.
@@ -33,7 +38,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
   Уникальность `(point_id, number)`.
 - `reservations` — брони: `point_id`, `table_id`, интервал `[starts_at, ends_at)`,
   `duration_minutes`, `status`, данные гостя, `operation_id`, `request_hash`,
-  `ended_at`, `cancel_reason`. Уникальность `(point_id, operation_id)`.
+  `point_reservation_id`, `ended_at`, `cancel_reason`. Уникальность
+  `(point_id, operation_id)` и `(point_id, point_reservation_id)`
+  (`point_reservation_id` — nullable, заполняется после принятия брони точкой).
 
 Статусы: `confirmed`, `seated`, `completed`, `no_show`, `cancelled`.
 Переходы:
@@ -99,27 +106,32 @@ Internal-эндпоинты (`X-Internal-Token`):
 
 Служебные: `GET /healthz`, `GET /readyz` (проверка PostgreSQL).
 
-## Связь с local-app и proto
+## Связь с local-app через gateway-ws
 
 HTTP-контракт повторяет локальный `BookingController` (маршруты `/api/tables`,
 `/api/reservations`), но в глобальном контуре добавлен `point_id` и префикс
-`/api/v1`.
+`/api/v1`. Сама точка доступна только через `gateway-ws` (WS-кадры 23–29
+протокола `gateway_ws.proto`), поэтому сервис общается с ней так:
 
-Проверка proto на 2026-12-20:
-
-- `services/gateway-ws/proto/gateway_ws.proto` в v2 (`fix/protobuf-sync`)
-  содержит кадры 1–22; booking-кадров (брони, столы, доступность) среди них нет.
-- `local-app/Restaurant.Server/Protos/gateway_ws.proto` содержит только кадры
-  1–7 (`Hello`, `HelloOk`, `Ping`, `Pong`, `OutboxReady`, `UpdateAvailable`,
-  `Error`), остальные кадры локальный клиент не разбирает.
-- Локальный `OutboxSender` отправляет события через HTTP
-  `POST /api/v1/outbox`, а `BookingController` события в outbox не пишет.
-- Ветка `feature/90-booking-service` создана от `develop`, где proto ещё
-  содержит только кадры 1–7.
-
-Итог: связать брони точки с облаком по текущему proto нельзя. Для синхронизации
-потребуется отдельное изменение proto/gateway (booking-кадры или outbox-события
-бронирования) и поддержка в `local-app`; в этот сервис и ветку оно не входит.
+- **Облако → точка.** После создания брони (`201`) сервис вызывает
+  `POST {GATEWAY_URL}/internal/v1/points/{point_id}/reservations` с
+  `X-Internal-Token`; шлюз отправляет точке `PlaceReservation` и возвращает
+  DTO с `reservation_id` точки, который сохраняется в
+  `reservations.point_reservation_id`. Отмена брони (`/cancel`) аналогично
+  вызывает `.../reservations/{point_reservation_id}/cancel`
+  (`CancelReservation`). Если `GATEWAY_URL` не задан или шлюз/точка недоступны,
+  операция в облаке всё равно выполняется (бронь сохраняется, синхронизация
+  пропускается с предупреждением в лог).
+- **Точка → облако.** `gateway-ws` публикует WS-пуши точки
+  (`ReservationStatusChanged`, `TableStatusChanged`) в `platform.events`
+  (`routing_key = point.<event_type>`, JSON-тело, заголовки `point_id`,
+  `occurred_at`). Consumer сервиса читает очередь
+  `booking-service.point-events` с привязкой `point.reservation.*` и применяет
+  `reservation.status_changed` (idempotency-ключ —
+  `(point_id, reservation_id)` из события) к облачной брони: обновляет
+  `status`, `ended_at` для `completed`/`no_show`/`cancelled`, `cancel_reason`.
+  События по броням, созданным не через облако, и события других типов
+  игнорируются.
 
 ## Тесты
 

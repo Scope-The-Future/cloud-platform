@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -12,16 +13,36 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.api.routes import router
 from app.core.config import settings
 from app.core.errors import ApiError
+from app.core.point_events import handle_point_event
 from app.db.database import dispose_database, engine
+from app.infrastructure.gateway import close_gateway_client
+from app.infrastructure.point_events import PointEventConsumer
+
+log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings.validate()
+    consumer: PointEventConsumer | None = None
+    if settings.point_events_consumer and settings.rabbitmq_url:
+        consumer = PointEventConsumer(settings.rabbitmq_url, handle_point_event)
+        try:
+            await consumer.start()
+        except Exception:
+            # Point events are a sync enhancement: keep serving HTTP even if
+            # RabbitMQ is temporarily unavailable at startup.
+            log.exception("point events consumer failed to start")
+            consumer = None
     try:
         yield
     finally:
-        await dispose_database()
+        try:
+            if consumer is not None:
+                await consumer.stop()
+        finally:
+            await close_gateway_client()
+            await dispose_database()
 
 
 app = FastAPI(title="booking-service", lifespan=lifespan)

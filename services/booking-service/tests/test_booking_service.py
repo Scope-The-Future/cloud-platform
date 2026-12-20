@@ -92,6 +92,22 @@ class FakeRepository:
             return None
         return reservation, self._find_table(reservation.table_id)
 
+    async def get_by_point_reservation_id(
+        self,
+        point_id: str,
+        point_reservation_id: str,
+        *,
+        for_update: bool = False,
+    ):
+        for reservation in self.reservations.values():
+            if (
+                reservation.point_id == point_id
+                and getattr(reservation, "point_reservation_id", None)
+                == point_reservation_id
+            ):
+                return reservation, self._find_table(reservation.table_id)
+        return None
+
     async def get_by_operation(self, point_id: str, operation_id: UUID):
         for reservation in self.reservations.values():
             if (

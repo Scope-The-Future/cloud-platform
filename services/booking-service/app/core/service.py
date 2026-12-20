@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 from uuid import UUID, uuid4
@@ -12,7 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.errors import ApiError
 from app.db.models import BookingTable, Reservation
+from app.infrastructure import gateway
 from app.infrastructure.repositories import BookingRepository
+
+log = logging.getLogger(__name__)
 
 RESERVATION_STATUSES = frozenset(
     {"confirmed", "seated", "completed", "no_show", "cancelled"}
@@ -132,6 +136,7 @@ def serialize_reservation(
         "phone": reservation.phone,
         "notes": reservation.notes,
         "operation_id": str(reservation.operation_id),
+        "point_reservation_id": getattr(reservation, "point_reservation_id", None),
         "created_at": iso(reservation.created_at),
         "updated_at": iso(reservation.updated_at),
         "ended_at": iso(reservation.ended_at),
@@ -506,7 +511,143 @@ class BookingService:
                 "OperationId is already used with another request",
             ) from exc
 
+        point_reservation_id = await self._push_reservation_to_point(
+            reservation, table
+        )
+        if point_reservation_id:
+            await self._attach_point_reservation_id(
+                reservation, point_reservation_id
+            )
         return serialize_reservation(reservation, table), 201
+
+    async def _push_reservation_to_point(
+        self,
+        reservation: Reservation,
+        table: BookingTable,
+    ) -> str | None:
+        """Forward a newly created reservation to the local point via gateway.
+
+        The cloud stays usable when the point is offline or the gateway is not
+        configured: the reservation is kept locally and the sync is skipped.
+        """
+        client = gateway.get_gateway_client()
+        if not client.enabled:
+            return None
+        try:
+            payload = await client.place_reservation(
+                reservation.point_id,
+                operation_id=str(reservation.operation_id),
+                table_number=table.number,
+                starts_at=iso(as_utc(reservation.starts_at)) or "",
+                duration_minutes=reservation.duration_minutes,
+                guest_id=reservation.guest_id or "",
+                guest_name=reservation.guest_name,
+                guest_count=reservation.guest_count,
+                phone=reservation.phone,
+                notes=reservation.notes,
+            )
+        except gateway.GatewayError as error:
+            log.warning(
+                "point=%s reservation=%s: place_reservation via gateway failed: %s",
+                reservation.point_id,
+                reservation.id,
+                error,
+            )
+            return None
+        return gateway.point_reservation_id(payload)
+
+    async def _attach_point_reservation_id(
+        self,
+        reservation: Reservation,
+        point_reservation_id: str,
+    ) -> None:
+        try:
+            async with self._session.begin():
+                reservation.point_reservation_id = point_reservation_id
+                await self._session.flush()
+        except IntegrityError:
+            log.warning(
+                "point=%s reservation=%s: point reservation id %s is already tracked",
+                reservation.point_id,
+                reservation.id,
+                point_reservation_id,
+            )
+            reservation.point_reservation_id = None
+
+    async def _cancel_point_reservation(
+        self,
+        reservation: Reservation,
+        reason: str | None,
+    ) -> None:
+        point_reservation_id = getattr(reservation, "point_reservation_id", None)
+        if not point_reservation_id:
+            return
+        client = gateway.get_gateway_client()
+        if not client.enabled:
+            return
+        try:
+            await client.cancel_reservation(
+                reservation.point_id,
+                point_reservation_id,
+                reason=reason or "",
+            )
+        except gateway.GatewayError as error:
+            log.warning(
+                "point=%s reservation=%s: cancel_reservation via gateway failed: %s",
+                reservation.point_id,
+                reservation.id,
+                error,
+            )
+
+    async def apply_point_reservation_status(
+        self,
+        *,
+        point_id: str,
+        point_reservation_id: str,
+        status: Any,
+        old_status: Any = None,
+        reason: str | None = None,
+        occurred_at: datetime | None = None,
+    ) -> bool:
+        """Apply a ``reservation.status_changed`` push from the point.
+
+        Returns ``False`` when the reservation is not tracked by this service.
+        """
+        normalized = normalize_status(status)
+        if normalized not in RESERVATION_STATUSES:
+            raise ApiError(
+                400,
+                "invalid_status",
+                f"Unknown reservation status: {status}",
+            )
+        async with self._session.begin():
+            existing = await self._repository.get_by_point_reservation_id(
+                point_id, point_reservation_id, for_update=True
+            )
+            if existing is None:
+                return False
+            reservation, table = existing
+            if reservation.status == normalized:
+                return True
+            if (reservation.status, normalized) not in ALLOWED_TRANSITIONS:
+                log.warning(
+                    "point=%s reservation=%s: point reported transition "
+                    "%s -> %s (old_status=%s)",
+                    point_id,
+                    reservation.id,
+                    reservation.status,
+                    normalized,
+                    old_status,
+                )
+            current = as_utc(occurred_at) or now()
+            reservation.status = normalized
+            reservation.updated_at = current
+            if normalized in {"completed", "no_show", "cancelled"}:
+                reservation.ended_at = reservation.ended_at or current
+            if normalized == "cancelled" and reason:
+                reservation.cancel_reason = reason
+            await self._session.flush()
+        return True
 
     async def get_reservation(
         self,
@@ -619,6 +760,7 @@ class BookingService:
             reservation.cancel_reason = reason
             reservation.updated_at = current
             await self._session.flush()
+        await self._cancel_point_reservation(reservation, reason)
         return serialize_reservation(reservation, table)
 
     async def set_status(

@@ -68,6 +68,27 @@ class BookingRepository:
         row = result.first()
         return (row[0], row[1]) if row else None
 
+    async def get_by_point_reservation_id(
+        self,
+        point_id: str,
+        point_reservation_id: str,
+        *,
+        for_update: bool = False,
+    ) -> tuple[Reservation, BookingTable] | None:
+        query = (
+            select(Reservation, BookingTable)
+            .join(BookingTable, Reservation.table_id == BookingTable.id)
+            .where(
+                Reservation.point_id == point_id,
+                Reservation.point_reservation_id == point_reservation_id,
+            )
+        )
+        if for_update:
+            query = query.with_for_update(of=Reservation)
+        result = await self._session.execute(query)
+        row = result.first()
+        return (row[0], row[1]) if row else None
+
     async def get_by_operation(
         self,
         point_id: str,
