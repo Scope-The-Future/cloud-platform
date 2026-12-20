@@ -44,6 +44,16 @@ CANCEL_EVENT_TYPES = frozenset(
     }
 )
 
+# The point tracks per-item statuses (kitchen display); the cloud order has
+# no item status column, so these events are acknowledged and skipped.
+ITEM_STATUS_EVENT_TYPES = frozenset(
+    {
+        "order_item.status_changed",
+        "order_item.status",
+        "order_item_status_changed",
+    }
+)
+
 _task: asyncio.Task[None] | None = None
 
 
@@ -115,6 +125,16 @@ async def _handle_message(message: aio_pika.abc.AbstractIncomingMessage) -> None
         headers=dict(message.headers or {}),
         body=body,
     )
+    if payload["event_type"] in ITEM_STATUS_EVENT_TYPES:
+        # Item status is local kitchen-display state; the cloud order only
+        # tracks whole-order status. Ack so the event is not left unhandled.
+        log.debug(
+            "skipping item status event routing_key=%s event_id=%s",
+            message.routing_key,
+            payload["event_id"],
+        )
+        await message.ack()
+        return
     if not payload["status"]:
         # A point event that is not a status transition is outside this
         # consumer's contract. Ack it so it does not block the queue.
@@ -179,6 +199,7 @@ async def run() -> None:
                     arguments={"x-dead-letter-exchange": "platform.dead"},
                 )
                 await queue.bind(events_exchange, routing_key="point.order.#")
+                await queue.bind(events_exchange, routing_key="point.order_item.#")
                 await queue.consume(_handle_message)
                 log.info("consuming %s from platform.events", QUEUE_NAME)
                 delay = 1.0

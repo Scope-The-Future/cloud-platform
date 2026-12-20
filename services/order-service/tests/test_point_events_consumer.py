@@ -76,6 +76,27 @@ def test_cancelled_event_without_status_maps_to_cancelled() -> None:
     assert payload["event_type"] == "order.cancelled"
 
 
+def test_item_status_event_is_recognized() -> None:
+    from app.infrastructure.point_events_consumer import ITEM_STATUS_EVENT_TYPES
+
+    order_id = str(uuid4())
+    item_id = str(uuid4())
+    payload = build_payload(
+        routing_key="point.order_item.status_changed",
+        message_id="event-4",
+        headers={"point_id": "point-1"},
+        body={
+            "order_id": order_id,
+            "item_id": item_id,
+            "old_status": "accepted",
+            "new_status": "in_progress",
+        },
+    )
+    assert payload["event_type"] == "order_item.status_changed"
+    assert payload["event_type"] in ITEM_STATUS_EVENT_TYPES
+    assert payload["order_id"] == order_id
+
+
 def test_local_enum_names_are_normalized() -> None:
     from app.core.service import normalize_point_status
 
