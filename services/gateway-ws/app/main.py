@@ -34,7 +34,7 @@ from . import gateway_mq_pb2 as mq_pb
 from . import gateway_ws_pb2 as ws_pb
 from .api.schemas import OutboxEventRequest, OutboxRequest
 from .api.routes import router as fleet_router
-from .core.errors import ApiError, PermanentDeliveryError
+from .core.errors import ApiError, PermanentDeliveryError, PointBusinessError
 from .core.service import FleetSyncService
 from .core.settings import Settings
 from .db.database import dispose_database, engine, session_factory
@@ -174,6 +174,9 @@ class Conn:
     pending_order_acks: dict[str, asyncio.Future[bool]] = field(
         default_factory=dict
     )
+    pending_business_responses: dict[
+        str, asyncio.Future[ws_pb.BusinessResponse]
+    ] = field(default_factory=dict)
 
     async def send(self, frame: "ws_pb.Frame") -> None:
         payload = frame.SerializeToString()
@@ -228,6 +231,26 @@ async def send_masterdata_batch(
     return all_results
 
 
+ORDER_EVENT_TYPE_MAP = {
+    "order.paid": "order_paid",
+    "order_paid": "order_paid",
+    "order.cancelled": "order_cancelled",
+    "order.canceled": "order_cancelled",
+    "order_cancelled": "order_cancelled",
+}
+
+
+def normalize_order_event(
+    event_type: str,
+    payload: dict,
+) -> tuple[str, dict]:
+    """Map broker order events to the local-app OrderEvent contract."""
+    body = payload if isinstance(payload, dict) else {}
+    raw_type = (event_type or str(body.get("event_type") or "")).strip()
+    inner = body.get("payload") if isinstance(body.get("payload"), dict) else body
+    return ORDER_EVENT_TYPE_MAP.get(raw_type, raw_type), inner
+
+
 async def send_order_event(
     point_id: str,
     event_id: str,
@@ -248,6 +271,7 @@ async def send_order_event(
             f"point {point_id} uses protocol v1 and cannot acknowledge order events"
         )
 
+    event_type, payload = normalize_order_event(event_type, payload)
     frame = ws_pb.Frame()
     event = frame.order_event
     event.event_id = event_id
@@ -272,6 +296,212 @@ async def send_order_event(
         return False
     finally:
         conn.pending_order_acks.pop(event_id, None)
+
+
+# ---------- исходящие бизнес-запросы к точке ----------
+def _business_error(
+    response: "ws_pb.BusinessResponse",
+    operation: str,
+) -> PointBusinessError:
+    return PointBusinessError(
+        response.error_code or "business_request_failed",
+        response.message or f"point rejected {operation}",
+    )
+
+
+def _business_payload(response: "ws_pb.BusinessResponse") -> dict:
+    if not response.HasField("payload"):
+        return {}
+    payload = MessageToDict(response.payload, preserving_proto_field_name=True)
+    return payload if isinstance(payload, dict) else {}
+
+
+async def send_business_request(
+    point_id: str,
+    frame: "ws_pb.Frame",
+    request_id: str,
+) -> "ws_pb.BusinessResponse":
+    """Send a business request frame to the point and await its correlated response."""
+    conn = connections.get(point_id)
+    if conn is None:
+        raise PointBusinessError("point_offline", f"point {point_id} is offline")
+    if getattr(conn, "protocol_version", PROTOCOL_VERSION) < 2:
+        raise PointBusinessError(
+            "unsupported_protocol",
+            f"point {point_id} uses protocol v1 and cannot handle business frames",
+        )
+    future: asyncio.Future[ws_pb.BusinessResponse] = (
+        asyncio.get_running_loop().create_future()
+    )
+    conn.pending_business_responses[request_id] = future
+    try:
+        await conn.send(frame)
+        return await asyncio.wait_for(future, timeout=BUSINESS_TIMEOUT_SEC)
+    except asyncio.TimeoutError as error:
+        raise PointBusinessError(
+            "point_timeout",
+            f"point {point_id} did not answer request {request_id}",
+        ) from error
+    finally:
+        conn.pending_business_responses.pop(request_id, None)
+
+
+def _reservation_starts_at(value: datetime | str) -> str:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return value
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    else:
+        value = value.astimezone(timezone.utc)
+    return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+async def request_point_reservation_status(
+    point_id: str,
+    reservation_id: str,
+) -> dict:
+    request_id = uuid4().hex
+    frame = ws_pb.Frame()
+    request = frame.get_reservation_status
+    request.request_id = request_id
+    request.reservation_id = reservation_id
+    response = await send_business_request(point_id, frame, request_id)
+    if not response.success:
+        raise _business_error(response, "fetch_reservation_status")
+    return _business_payload(response)
+
+
+async def place_point_reservation(
+    point_id: str,
+    *,
+    operation_id: str,
+    table_number: str,
+    starts_at: datetime | str,
+    duration_minutes: int,
+    guest_id: str = "",
+    guest_name: str | None = None,
+    guest_count: int | None = None,
+    phone: str | None = None,
+    notes: str | None = None,
+) -> dict:
+    request_id = uuid4().hex
+    frame = ws_pb.Frame()
+    request = frame.place_reservation
+    request.request_id = request_id
+    request.guest_id = guest_id
+    request.idempotency_key = str(operation_id)
+    request.point_id = point_id
+    reservation: dict = {
+        "operation_id": str(operation_id),
+        "table_number": table_number,
+        "starts_at": _reservation_starts_at(starts_at),
+        "duration_minutes": int(duration_minutes),
+    }
+    for key, value in (
+        ("guest_name", guest_name),
+        ("guest_count", guest_count),
+        ("phone", phone),
+        ("notes", notes),
+    ):
+        if value is not None and value != "":
+            reservation[key] = value
+    ParseDict(reservation, request.reservation)
+    response = await send_business_request(point_id, frame, request_id)
+    if not response.success:
+        raise _business_error(response, "place_reservation")
+    return _business_payload(response)
+
+
+async def cancel_point_reservation(
+    point_id: str,
+    reservation_id: str,
+    reason: str = "",
+) -> dict:
+    request_id = uuid4().hex
+    frame = ws_pb.Frame()
+    request = frame.cancel_reservation
+    request.request_id = request_id
+    request.reservation_id = reservation_id
+    request.reason = reason or ""
+    request.point_id = point_id
+    response = await send_business_request(point_id, frame, request_id)
+    if not response.success:
+        raise _business_error(response, "cancel_reservation")
+    return _business_payload(response)
+
+
+async def get_point_tables_availability(
+    point_id: str,
+    from_unix_ms: int,
+    to_unix_ms: int,
+    guest_count: int = 0,
+) -> dict:
+    request_id = uuid4().hex
+    frame = ws_pb.Frame()
+    request = frame.get_tables_availability
+    request.request_id = request_id
+    request.point_id = point_id
+    request.from_unix_ms = int(from_unix_ms)
+    request.to_unix_ms = int(to_unix_ms)
+    request.guest_count = int(guest_count)
+    response = await send_business_request(point_id, frame, request_id)
+    if not response.success:
+        raise _business_error(response, "fetch_tables_availability")
+    return _business_payload(response)
+
+
+async def request_point_menu(point_id: str) -> dict:
+    request_id = uuid4().hex
+    frame = ws_pb.Frame()
+    request = frame.menu_request
+    request.request_id = request_id
+    request.point_id = point_id
+    response = await send_business_request(point_id, frame, request_id)
+    if not response.success:
+        raise _business_error(response, "fetch_menu")
+    return _business_payload(response)
+
+
+async def place_point_online_order(
+    point_id: str,
+    order: dict,
+    *,
+    guest_id: str = "",
+    idempotency_key: str = "",
+) -> dict:
+    request_id = uuid4().hex
+    frame = ws_pb.Frame()
+    request = frame.place_online_order
+    request.request_id = request_id
+    request.guest_id = guest_id
+    request.idempotency_key = idempotency_key
+    request.point_id = point_id
+    ParseDict(order, request.order)
+    response = await send_business_request(point_id, frame, request_id)
+    if not response.success:
+        raise _business_error(response, "create_order")
+    return _business_payload(response)
+
+
+async def get_point_order_status(
+    point_id: str,
+    order_id: str,
+    *,
+    guest_id: str = "",
+) -> dict:
+    request_id = uuid4().hex
+    frame = ws_pb.Frame()
+    request = frame.get_order_status
+    request.request_id = request_id
+    request.guest_id = guest_id
+    request.order_id = order_id
+    response = await send_business_request(point_id, frame, request_id)
+    if not response.success:
+        raise _business_error(response, "fetch_order_status")
+    return _business_payload(response)
 
 
 def _masterdata_frame(updates: list[PointUpdate]) -> ws_pb.Frame:
@@ -523,6 +753,181 @@ async def _receive_business_request(conn: Conn, frame: ws_pb.Frame) -> None:
         )
         return
     await conn.send(_business_response("", "", error_code="unsupported_business_request", message="unsupported business frame"))
+
+
+# ---------- ответы точки и её WS-пуши ----------
+def _receive_business_response(
+    conn: Conn,
+    response: ws_pb.BusinessResponse,
+) -> None:
+    future = conn.pending_business_responses.get(response.request_id)
+    if future is None or future.done():
+        log.info(
+            "point=%s ignoring unexpected business response request_id=%s",
+            conn.point_id,
+            response.request_id,
+        )
+        return
+    future.set_result(response)
+
+
+def _unix_ms_iso(value: int) -> str:
+    moment = (
+        datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+        if value > 0
+        else datetime.now(timezone.utc)
+    )
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+async def _publish_point_push(
+    conn: Conn,
+    event_id: str,
+    event_type: str,
+    at_unix_ms: int,
+    data: dict,
+) -> None:
+    if not event_id:
+        log.warning(
+            "point=%s dropping %s without event_id", conn.point_id, event_type
+        )
+        return
+    fleet_service = getattr(app.state, "fleet_service", None)
+    if fleet_service is None:
+        log.warning(
+            "point=%s dropping %s: fleet service is not ready",
+            conn.point_id,
+            event_type,
+        )
+        return
+    occurred_at = (
+        datetime.fromtimestamp(at_unix_ms / 1000, tz=timezone.utc)
+        if at_unix_ms > 0
+        else datetime.now(timezone.utc)
+    )
+    try:
+        await fleet_service.publish_point_event(
+            point_id=conn.point_id,
+            event_id=event_id,
+            event_type=event_type,
+            occurred_at=occurred_at,
+            data=data,
+        )
+    except Exception:
+        log.exception(
+            "point=%s failed to publish %s event=%s",
+            conn.point_id,
+            event_type,
+            event_id,
+        )
+
+
+def _push_point_matches(conn: Conn, point_id: str, kind: str) -> bool:
+    if point_id and point_id != conn.point_id:
+        log.warning(
+            "point=%s ignoring %s for point=%s",
+            conn.point_id,
+            kind,
+            point_id,
+        )
+        return False
+    return True
+
+
+async def _receive_order_status_changed(
+    conn: Conn,
+    message: ws_pb.OrderStatusChanged,
+) -> None:
+    if not _push_point_matches(conn, message.point_id, "order_status_changed"):
+        return
+    if not message.order_id:
+        log.warning(
+            "point=%s ignoring order_status_changed without order_id",
+            conn.point_id,
+        )
+        return
+    at = _unix_ms_iso(message.at_unix_ms)
+    if message.item_id:
+        event_type = "order_item.status_changed"
+        data = {
+            "order_id": message.order_id,
+            "item_id": message.item_id,
+            "old_status": message.old_status,
+            "new_status": message.new_status,
+            "at": at,
+        }
+    else:
+        event_type = "order.status_changed"
+        data = {
+            "order_id": message.order_id,
+            "old_status": message.old_status,
+            "new_status": message.new_status,
+            "at": at,
+        }
+    await _publish_point_push(
+        conn, message.event_id, event_type, message.at_unix_ms, data
+    )
+
+
+async def _receive_reservation_status_changed(
+    conn: Conn,
+    message: ws_pb.ReservationStatusChanged,
+) -> None:
+    if not _push_point_matches(
+        conn, message.point_id, "reservation_status_changed"
+    ):
+        return
+    if not message.reservation_id or not message.new_status:
+        log.warning(
+            "point=%s ignoring reservation_status_changed without reservation_id/new_status",
+            conn.point_id,
+        )
+        return
+    at = _unix_ms_iso(message.at_unix_ms)
+    data = {
+        "reservation_id": message.reservation_id,
+        "table_number": message.table_number,
+        "old_status": message.old_status,
+        "new_status": message.new_status,
+        "reason": message.reason,
+        "at": at,
+    }
+    await _publish_point_push(
+        conn,
+        message.event_id,
+        "reservation.status_changed",
+        message.at_unix_ms,
+        data,
+    )
+
+
+async def _receive_table_status_changed(
+    conn: Conn,
+    message: ws_pb.TableStatusChanged,
+) -> None:
+    if not _push_point_matches(conn, message.point_id, "table_status_changed"):
+        return
+    if not message.table_number:
+        log.warning(
+            "point=%s ignoring table_status_changed without table_number",
+            conn.point_id,
+        )
+        return
+    at = _unix_ms_iso(message.at_unix_ms)
+    data = {
+        "table_number": message.table_number,
+        "occupancy": message.occupancy,
+        "active_reservation_id": message.active_reservation_id,
+        "active_reservation_status": message.active_reservation_status,
+        "at": at,
+    }
+    await _publish_point_push(
+        conn,
+        message.event_id,
+        "table.status_changed",
+        message.at_unix_ms,
+        data,
+    )
 
 
 async def _receive_menu_snapshot(conn: Conn, frame: ws_pb.Frame) -> None:
@@ -971,6 +1376,16 @@ async def ws_endpoint(ws: WebSocket):
                     _acknowledge_masterdata(conn, frame.masterdata_batch_ack)
                 case "menu_request" | "place_online_order" | "get_order_status":
                     await _receive_business_request(conn, frame)
+                case "business_response":
+                    _receive_business_response(conn, frame.business_response)
+                case "order_status_changed":
+                    await _receive_order_status_changed(conn, frame.order_status_changed)
+                case "reservation_status_changed":
+                    await _receive_reservation_status_changed(
+                        conn, frame.reservation_status_changed
+                    )
+                case "table_status_changed":
+                    await _receive_table_status_changed(conn, frame.table_status_changed)
                 case "menu_snapshot":
                     await _receive_menu_snapshot(conn, frame)
                 case "dish_image_upload_start" | "dish_image_chunk" | "dish_image_upload_complete":
@@ -994,8 +1409,17 @@ async def ws_endpoint(ws: WebSocket):
                                 ack.error_code,
                             )
                         pending.set_result(bool(ack.accepted))
+                case None:
+                    # Пустой кадр (b"") — невалидное сообщение; сохраняем BAD_MESSAGE.
+                    await conn.send(error_frame(ws_pb.ERROR_CODE_BAD_MESSAGE, "пустой кадр"))
                 case _:
-                    await conn.send(error_frame(ws_pb.ERROR_CODE_BAD_MESSAGE, "неподдерживаемый кадр"))
+                    # Неизвестный/неожиданный oneof (в т.ч. пуши 26/27/28 и
+                    # BusinessResponse): не рвём соединение и не шлём Error.
+                    log.warning(
+                        "point=%s ignoring unsupported frame=%s",
+                        point_id,
+                        frame.WhichOneof("body"),
+                    )
     except WebSocketDisconnect:
         pass
     except Exception:
@@ -1013,6 +1437,11 @@ async def ws_endpoint(ws: WebSocket):
         for pending in conn.pending_order_acks.values():
             if not pending.done():
                 pending.set_result(False)
+        for pending in conn.pending_business_responses.values():
+            if not pending.done():
+                pending.set_exception(
+                    PointBusinessError("point_offline", "point WebSocket disconnected")
+                )
         if image_uploads is not None:
             removed = image_uploads.discard_all(point_id, owner=conn.connection_id)
             if removed:
@@ -1036,6 +1465,163 @@ async def notify(body: Notify) -> dict:
 async def list_connections() -> dict:
     # Fleet Sync вызывает после своего рестарта и по gateway.started, чтобы сверить, кто online
     return {"points": sorted(connections)}
+
+
+# ---------- внутренний HTTP API для облачных сервисов (booking/order/menu) ----------
+class InternalPlaceReservation(BaseModel):
+    operation_id: str = Field(min_length=1)
+    table_number: str = Field(min_length=1)
+    starts_at: datetime
+    duration_minutes: int = Field(default=60, ge=1)
+    guest_id: str = ""
+    guest_name: str | None = None
+    guest_count: int | None = None
+    phone: str | None = None
+    notes: str | None = None
+
+
+class InternalCancelReservation(BaseModel):
+    reason: str = ""
+
+
+def _point_error_status(error_code: str) -> int:
+    return {
+        "point_offline": 503,
+        "unsupported_protocol": 503,
+        "point_timeout": 504,
+        "not_found": 404,
+        "bad_request": 400,
+        "conflict": 409,
+        "point_id_mismatch": 409,
+    }.get(error_code, 502)
+
+
+async def _call_point(awaitable):
+    try:
+        return await awaitable
+    except PointBusinessError as error:
+        raise ApiError(
+            _point_error_status(error.error_code),
+            error.error_code,
+            error.message,
+        ) from error
+
+
+@app.get(
+    "/internal/v1/points/{point_id}/reservations/{reservation_id}",
+    dependencies=[Depends(require_internal)],
+)
+async def internal_get_reservation_status(
+    point_id: str,
+    reservation_id: str,
+) -> dict:
+    return await _call_point(
+        request_point_reservation_status(point_id, reservation_id)
+    )
+
+
+@app.post(
+    "/internal/v1/points/{point_id}/reservations",
+    dependencies=[Depends(require_internal)],
+)
+async def internal_place_reservation(
+    point_id: str,
+    body: InternalPlaceReservation,
+) -> dict:
+    return await _call_point(
+        place_point_reservation(
+            point_id,
+            operation_id=body.operation_id,
+            table_number=body.table_number,
+            starts_at=body.starts_at,
+            duration_minutes=body.duration_minutes,
+            guest_id=body.guest_id,
+            guest_name=body.guest_name,
+            guest_count=body.guest_count,
+            phone=body.phone,
+            notes=body.notes,
+        )
+    )
+
+
+@app.post(
+    "/internal/v1/points/{point_id}/reservations/{reservation_id}/cancel",
+    dependencies=[Depends(require_internal)],
+)
+async def internal_cancel_reservation(
+    point_id: str,
+    reservation_id: str,
+    body: InternalCancelReservation | None = None,
+) -> dict:
+    return await _call_point(
+        cancel_point_reservation(
+            point_id,
+            reservation_id,
+            reason=(body.reason if body else ""),
+        )
+    )
+
+
+@app.get(
+    "/internal/v1/points/{point_id}/tables/availability",
+    dependencies=[Depends(require_internal)],
+)
+async def internal_tables_availability(
+    point_id: str,
+    from_unix_ms: int,
+    to_unix_ms: int,
+    guest_count: int = 0,
+) -> dict:
+    return await _call_point(
+        get_point_tables_availability(
+            point_id, from_unix_ms, to_unix_ms, guest_count
+        )
+    )
+
+
+@app.get(
+    "/internal/v1/points/{point_id}/menu",
+    dependencies=[Depends(require_internal)],
+)
+async def internal_point_menu(point_id: str) -> dict:
+    return await _call_point(request_point_menu(point_id))
+
+
+@app.post(
+    "/internal/v1/points/{point_id}/orders",
+    dependencies=[Depends(require_internal)],
+)
+async def internal_place_order(
+    point_id: str,
+    body: dict,
+) -> dict:
+    return await _call_point(
+        place_point_online_order(
+            point_id,
+            body,
+            guest_id=str(body.get("guest_id") or ""),
+            idempotency_key=str(
+                body.get("idempotency_key")
+                or body.get("operation_id")
+                or body.get("operationId")
+                or ""
+            ),
+        )
+    )
+
+
+@app.get(
+    "/internal/v1/points/{point_id}/orders/{order_id}",
+    dependencies=[Depends(require_internal)],
+)
+async def internal_order_status(
+    point_id: str,
+    order_id: str,
+    guest_id: str = "",
+) -> dict:
+    return await _call_point(
+        get_point_order_status(point_id, order_id, guest_id=guest_id)
+    )
 
 
 @app.get("/healthz")

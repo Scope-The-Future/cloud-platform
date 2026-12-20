@@ -203,6 +203,32 @@ class FleetSyncService:
             event.published_at = datetime.now(timezone.utc)
             return True
 
+    async def publish_point_event(
+        self,
+        *,
+        point_id: str,
+        event_id: str,
+        event_type: str,
+        occurred_at: datetime,
+        data: dict[str, Any],
+    ) -> None:
+        """Publish a point-originated WS push event to ``platform.events``."""
+        try:
+            point_uuid = UUID(point_id)
+            event_uuid = UUID(event_id)
+        except (ValueError, AttributeError) as error:
+            raise ValueError("point_id and event_id must be UUIDs") from error
+        if not event_type or not isinstance(data, dict):
+            raise ValueError("event_type and data are required")
+        await self._rabbitmq.publish_point_event(
+            event_id=event_uuid,
+            point_id=point_uuid,
+            event_type=event_type,
+            occurred_at=occurred_at,
+            received_at=datetime.now(timezone.utc),
+            data=data,
+        )
+
     async def publish_unpublished_events(self) -> None:
         async with self._sessions() as session:
             event_ids = await OutboxRepository(session).unpublished()

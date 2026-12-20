@@ -22,10 +22,10 @@ message Frame {
     OutboxBatchAck outbox_batch_ack = 9;  // шлюз -> точка: результат приёма batch
     MasterdataBatch masterdata_batch = 10; // шлюз -> точка: обновления для применения
     MasterdataBatchAck masterdata_batch_ack = 11; // точка -> шлюз: результат применения
-    MenuRequest menu_request = 12;               // точка -> шлюз: запрос меню
-    PlaceOnlineOrder place_online_order = 13;    // точка -> шлюз: создание online-заказа
-    GetOrderStatus get_order_status = 14;        // точка -> шлюз: статус заказа
-    BusinessResponse business_response = 15;     // шлюз -> точка: результат запроса
+    MenuRequest menu_request = 12;               // в обе стороны: запрос меню
+    PlaceOnlineOrder place_online_order = 13;    // в обе стороны: создание online-заказа
+    GetOrderStatus get_order_status = 14;        // в обе стороны: статус заказа
+    BusinessResponse business_response = 15;     // ответ на любой бизнес-запрос (operation-specific)
     OrderEvent order_event = 16;                 // шлюз -> точка: событие заказа
     OrderEventAck order_event_ack = 17;          // точка -> шлюз: подтверждение
     DishImageUploadStart dish_image_upload_start = 18;       // точка -> шлюз: начало загрузки фото
@@ -33,6 +33,13 @@ message Frame {
     DishImageUploadComplete dish_image_upload_complete = 20; // точка -> шлюз: конец загрузки
     DishImageUploadResult dish_image_upload_result = 21;
     MenuSnapshot menu_snapshot = 22;     // точка -> шлюз: снимок меню
+    GetReservationStatus get_reservation_status = 23;   // шлюз -> точка: статус брони
+    PlaceReservation place_reservation = 24;            // шлюз -> точка: создание брони
+    GetTablesAvailability get_tables_availability = 25; // шлюз -> точка: доступные столы
+    OrderStatusChanged order_status_changed = 26;       // точка -> шлюз: статус заказа/позиции сменился на кухне
+    ReservationStatusChanged reservation_status_changed = 27; // точка -> шлюз: статус брони изменился
+    TableStatusChanged table_status_changed = 28;       // точка -> шлюз: состояние стола изменилось
+    CancelReservation cancel_reservation = 29;          // шлюз -> точка: гость отменяет бронь с сайта
   }
 }
 
@@ -154,15 +161,24 @@ message MenuSnapshot {
   google.protobuf.Struct payload = 4;
 }
 
+// Ответ точки на бизнес-запрос. operation задаёт семантику payload:
+//   "fetch_menu"                 -> payload = MenuDto
+//   "fetch_order_status"         -> payload = OrderDto
+//   "create_order"               -> payload = OrderDto
+//   "fetch_reservation_status"   -> payload = TableReservationDto
+//   "place_reservation"          -> payload = TableReservationDto
+//   "cancel_reservation"         -> payload = TableReservationDto
+//   "fetch_tables_availability"  -> payload = { at, from?, to?, tables: [TableOverviewDto...] }
 message BusinessResponse {
   string request_id = 1;
   string operation = 2;
   bool success = 3;
-  string error_code = 4;
+  string error_code = 4;                // not_found | bad_request | conflict | point_id_mismatch | internal
   string message = 5;
   google.protobuf.Struct payload = 6;
 }
 
+// Событие заказа от шлюза (например, онлайн-оплата). Точка отвечает OrderEventAck.
 message OrderEvent {
   string event_id = 1;
   string event_type = 2;
@@ -174,6 +190,84 @@ message OrderEventAck {
   string event_id = 1;
   bool accepted = 2;
   string error_code = 3;
+}
+
+// Шлюз -> точка: запрос статуса брони по reservation_id.
+message GetReservationStatus {
+  string request_id = 1;
+  string reservation_id = 2;             // GUID
+}
+
+// Шлюз -> точка: создание брони (онлайн-бронирование через сайт).
+// reservation = {
+//   operation_id, table_number?, starts_at (ISO-8601 UTC), duration_minutes,
+//   guest_name?, guest_count?, phone?, notes?
+// }
+message PlaceReservation {
+  string request_id = 1;
+  string guest_id = 2;
+  string idempotency_key = 3;            // = operation_id внутри reservation
+  google.protobuf.Struct reservation = 4;
+  string point_id = 5;
+}
+
+// Шлюз -> точка: доступные столы на окно [from, to).
+// Ответ точки — BusinessResponse(operation="fetch_tables_availability",
+// payload = { at, from?, to?, tables: [{table_number, capacity, occupancy, available, conflict?}] }).
+message GetTablesAvailability {
+  string request_id = 1;
+  string point_id = 2;
+  int64 from_unix_ms = 3;
+  int64 to_unix_ms = 4;
+  int32 guest_count = 5;                 // 0 = без фильтра по вместимости
+}
+
+// Точка -> шлюз: статус заказа или позиции изменился на кухне (KDS поменял статус).
+// item_id пустой => сменился статус заказа целиком; непустой => конкретной позиции.
+message OrderStatusChanged {
+  string event_id = 1;                   // GUID, ключ идемпотентности
+  string order_id = 2;
+  string item_id = 3;                    // пусто = заказ целиком
+  string old_status = 4;
+  string new_status = 5;
+  int64 at_unix_ms = 6;
+  string point_id = 7;
+}
+
+// Точка -> шлюз: статус брони изменился (WS-инициированные операции:
+// PlaceReservation -> confirmed, CancelReservation -> cancelled).
+// old_status пустой => бронь создана.
+// Статусы: confirmed|seated|completed|no_show|cancelled.
+message ReservationStatusChanged {
+  string event_id = 1;                   // GUID, ключ идемпотентности
+  string reservation_id = 2;
+  string table_number = 3;               // стол брони
+  string old_status = 4;                 // "" при создании
+  string new_status = 5;
+  string reason = 6;                     // причина отмены, если есть
+  int64 at_unix_ms = 7;
+  string point_id = 8;
+}
+
+// Точка -> шлюз: состояние стола изменилось (free/reserved/seated).
+message TableStatusChanged {
+  string event_id = 1;                   // GUID, ключ идемпотентности
+  string table_number = 2;
+  string occupancy = 3;                  // free | reserved | seated
+  string active_reservation_id = 4;      // "" = нет активной брони
+  string active_reservation_status = 5;  // confirmed | seated (статус активной брони)
+  int64 at_unix_ms = 6;
+  string point_id = 7;
+}
+
+// Шлюз -> точка: гость отменяет бронь с сайта. Ответ точки —
+// BusinessResponse(operation="cancel_reservation", payload=TableReservationDto);
+// ошибки: bad_request (не GUID), not_found, conflict (уже отменена/NoShow).
+message CancelReservation {
+  string request_id = 1;
+  string reservation_id = 2;             // GUID
+  string reason = 3;                     // причина отмены от гостя
+  string point_id = 4;                   // для маршрутизации/сверки
 }
 
 // Загрузка фото блюда из точки напрямую через WebSocket.
