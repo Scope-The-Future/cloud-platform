@@ -22,7 +22,7 @@ async def run():
     try:
         async with engine.begin() as connection:
             await connection.execute(text('SELECT pg_advisory_xact_lock(:lock)'), {'lock': 8182050})
-            password = read_secret('POSTGRES_PASSWORD')
+            password = read_secret('IDENTITY_RUNTIME_PASSWORD')
             exists = await connection.scalar(text("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'identity_app')"))
             if not exists:
                 await connection.execute(text('CREATE ROLE identity_app LOGIN'))

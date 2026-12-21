@@ -44,9 +44,7 @@ SQL выполняется в репозиториях. На запрос и и�
 
 Общий Compose находится в `infra/global-server/docker-compose.yml`. Единый контейнер identity после готовности PostgreSQL выполняет Alembic, создаёт администратора и запускает API. Существующая БД используется повторно; данные не удаляются. Миграции и bootstrap защищены блокировками PostgreSQL.
 
-`IDENTITY_MIGRATION_DATABASE_URL_FILE` указывает на Docker secret с DSN владельца БД для инициализации. Runtime подключается как `identity_app` со своим паролем. Роль `identity_app` создаётся при запуске, её пароль синхронизируется с секретом runtime. Владелец DSN миграций должен иметь право CREATEROLE. Необходимы также `IDENTITY_ADMIN_LOGIN` и `IDENTITY_ADMIN_PASSWORD_FILE`. При ошибке подготовки API не запускается.
-
-Учётные данные мигратора доступны внутри контейнера; доступ к контейнеру необходимо ограничить.
+Настройки передаются из `.env` общего Compose. Для миграций используются существующие `POSTGRES_USER` и `POSTGRES_PASSWORD`; runtime работает от `identity_app` с паролем `IDENTITY_RUNTIME_PASSWORD`. При запуске роль создаётся автоматически; пользователь миграций должен иметь право CREATEROLE. Также обязательны `IDENTITY_ADMIN_LOGIN`, `IDENTITY_ADMIN_PASSWORD` и постоянный `KEY_ENCRYPTION_KEY`. При ошибке подготовки API не запускается. Не добавляйте `.env` с паролями в Git.
 
 ## API и ключи
 
