@@ -188,6 +188,14 @@ async def store_menu(
     )
 
 
+@router.get("/api/v1/points", dependencies=[Depends(require_internal)])
+async def list_points(session: AsyncSession = Depends(get_database_session)) -> dict:
+    points = await PointMenuRepository().list_points(session)
+    return {"points": [{"id": str(point.point_id),
+                        "accepts_online_orders": point.accepts_online_orders}
+                       for point in points]}
+
+
 @router.get(
     "/api/v1/points/{point_id}/menu",
     dependencies=[Depends(require_internal)],

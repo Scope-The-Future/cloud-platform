@@ -112,6 +112,10 @@ class MenuImageRepository:
 
 
 class PointMenuRepository:
+    async def list_points(self, session: AsyncSession) -> list[PointMenu]:
+        result = await session.execute(select(PointMenu).order_by(PointMenu.point_id).limit(1000))
+        return list(result.scalars())
+
     async def get(
         self,
         session: AsyncSession,
