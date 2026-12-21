@@ -3,7 +3,7 @@
 Бэкенд использует общие PostgreSQL, Redis и RabbitMQ из отдельного репозитория
 [infra](https://github.com/Scope-The-Future/infra), каталог `global-server`.
 В этом сервисе нет Compose, контейнеров хранилищ или собственных брокеров.
-Dockerfile содержит targets `runtime` и `setup`; по умолчанию собирается runtime.
+Dockerfile собирает единый контейнер: при старте выполняются миграции и создание администратора, затем запускается API.
 
 ## Слои приложения
 
@@ -11,7 +11,7 @@ Dockerfile содержит targets `runtime` и `setup`; по умолчани�
 - `app/core`: ротация ключей, авторизация, bootstrap, доставка outbox.
 - `app/infrastructure`: SQLAlchemy-репозитории, UnitOfWork, Redis/RabbitMQ-адаптеры.
 - `app/db`: AsyncEngine, фабрика AsyncSession, ORM-модели.
-- `db/alembic`: миграции, исполняемые отдельным job из infra.
+- `db/alembic`: миграции, исполняемые при запуске контейнера.
 
 SQL выполняется в репозиториях. На запрос и итерацию worker создаётся своя сессия.
 Транзакции ограничены бизнес-операциями; ошибка приводит к rollback.
@@ -42,23 +42,11 @@ SQL выполняется в репозиториях. На запрос и и�
 
 ## Развёртывание
 
-Общий Compose и задания находятся только в `infra/global-server/docker-compose.yml`.
-Порядок: существующий postgres healthy → identity-migrate → identity-bootstrap →
-identity-service. Мигратор использует владельца общей БД из infra, runtime — роль
-identity_app с отдельным паролем. Роль создаёт infra; приложение роли не создаёт.
+Общий Compose находится в `infra/global-server/docker-compose.yml`. Единый контейнер identity после готовности PostgreSQL выполняет Alembic, создаёт администратора и запускает API. Существующая БД используется повторно; данные не удаляются. Миграции и bootstrap защищены блокировками PostgreSQL.
 
-Мигратор исполняет `alembic upgrade head` из setup-образа. Python-ревизии создают
-схему, таблицы, индексы, каталог ролей и права runtime; отдельных SQL-файлов нет.
-Bootstrap запускает `python db/bootstrap.py`, требует готовую схему и каталог,
-получает IDENTITY_ADMIN_LOGIN и IDENTITY_ADMIN_PASSWORD / IDENTITY_ADMIN_PASSWORD_FILE.
-Повторный bootstrap сохраняет пароль и назначения, не повышает права существующего
-обычного пользователя. MFA не обходится, авторизованная сессия не создаётся.
+`IDENTITY_MIGRATION_DATABASE_URL_FILE` указывает на Docker secret с DSN владельца БД для инициализации. Runtime подключается как `identity_app` со своим паролем. Роль `identity_app` создаётся при запуске, её пароль синхронизируется с секретом runtime. Владелец DSN миграций должен иметь право CREATEROLE. Необходимы также `IDENTITY_ADMIN_LOGIN` и `IDENTITY_ADMIN_PASSWORD_FILE`. При ошибке подготовки API не запускается.
 
-Таблицы сервиса находятся в схеме identity общей БД. Версии Alembic хранятся в
-`public.identity_alembic_version`, чтобы не конфликтовать с миграциями других сервисов.
-Ревизии: 0001_identity → 0002_roles → 0003_outbox_delivery → 0004_runtime_permissions.
-Новые миграции выполнять отдельным job;
-приложение при старте не создаёт и не изменяет схему.
+Учётные данные мигратора доступны внутри контейнера; доступ к контейнеру необходимо ограничить.
 
 ## API и ключи
 
