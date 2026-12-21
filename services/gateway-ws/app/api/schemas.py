@@ -68,6 +68,15 @@ class PointProvisionResponse(BaseModel):
     push_token: str
 
 
+class PointListItem(BaseModel):
+    id: str
+    is_online: bool
+
+
+class PointListResponse(BaseModel):
+    points: list[PointListItem]
+
+
 class GatewayEventRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
