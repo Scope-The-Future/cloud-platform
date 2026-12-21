@@ -1,17 +1,22 @@
 import ipaddress
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Depends, Header, Request
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (
     GatewayEventRequest,
     OutboxRequest,
     OutboxResponse,
+    PointListItem,
+    PointListResponse,
     PointProvisionRequest,
     PointProvisionResponse,
 )
 from app.core.errors import ApiError
 from app.core.security import internal_token_matches
+from app.db.database import get_database_session
+from app.infrastructure.repositories import PointRepository
 
 router = APIRouter()
 
@@ -62,6 +67,23 @@ async def receive_outbox(
         body, authorization, source_ip
     )
     return OutboxResponse(results=results)
+
+
+@router.get("/api/v1/points", response_model=PointListResponse)
+async def list_points(
+    request: Request,
+    x_internal_token: str = Header(default=""),
+    session: AsyncSession = Depends(get_database_session),
+) -> PointListResponse:
+    """Return all active points (online and offline) for the customer site."""
+    _internal_auth(request, x_internal_token)
+    points = await PointRepository(session).list_active()
+    return PointListResponse(
+        points=[
+            PointListItem(id=str(point.point_id), is_online=point.is_online)
+            for point in points
+        ]
+    )
 
 
 @router.post(
