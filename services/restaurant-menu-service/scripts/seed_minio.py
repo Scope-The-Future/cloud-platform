@@ -5,9 +5,10 @@ The export contains image keys but no image files. When a file is not found in
 objects are left untouched, so real images can be uploaded later without the
 seed replacing them.
 
-The script also creates ``menu_images`` rows. This is required because the
-menu API resolves image URLs through that table rather than looking up MinIO
-objects by the menu's image key directly.
+Pass ``--point-id`` to also create ``menu_images`` rows. This is required for
+the menu API to resolve image URLs: it looks them up through that table rather
+than reading MinIO objects by the menu's image key directly. Without a point,
+the script only fills MinIO.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ PLACEHOLDER_PNG = bytes.fromhex(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("seed_file", type=Path, help="seed_data.json export")
-    parser.add_argument("--point-id", required=True, help="point UUID")
+    parser.add_argument("--point-id", help="point UUID; enables menu_images bindings")
     parser.add_argument(
         "--image-dir",
         type=Path,
@@ -115,7 +116,8 @@ async def seed_database(
 
 def main() -> None:
     args = parse_args()
-    uuid.UUID(args.point_id)
+    if args.point_id:
+        uuid.UUID(args.point_id)
     keys = image_keys(args.seed_file)
     client = make_client(args)
     rows = []
@@ -126,7 +128,9 @@ def main() -> None:
         content_type = mimetypes.guess_type(str(source or image_key))[0] or "image/png"
         if content_type not in {"image/jpeg", "image/png", "image/webp"}:
             content_type = "image/png"
-        asset_id = uuid.uuid5(uuid.NAMESPACE_URL, f"menu-seed:{args.point_id}:{image_key}")
+        asset_id = uuid.uuid5(
+            uuid.NAMESPACE_URL, f"menu-seed:{args.point_id or ''}:{image_key}"
+        )
         # Keep the object key equal to the ImageKey from the export. This is
         # useful for existing point data whose image references already use
         # keys such as ``dishes/borscht.jpg``.
@@ -142,7 +146,9 @@ def main() -> None:
             len(body),
             hashlib.sha256(body).hexdigest(),
         ))
-    bound = asyncio.run(seed_database(args, rows))
+    bound = 0
+    if args.point_id:
+        bound = asyncio.run(seed_database(args, rows))
     print(f"image keys: {len(keys)}, objects created: {created}, bindings inserted: {bound}")
 
 
