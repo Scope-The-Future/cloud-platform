@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.routes import router
+from app.api.customer_login import router as customer_login_router
 from app.config import Settings
 from app.core.errors import AdminSessionRequired, ConflictError, IdentityError, InvalidAccessToken, StorageError
 from app.core.keys import KeyService
@@ -75,6 +76,7 @@ def create_app() -> FastAPI:
     application = FastAPI(title='identity-service', lifespan=lifespan)
     application.add_exception_handler(IdentityError, identity_error_handler)
     application.include_router(router)
+    application.include_router(customer_login_router)
     return application
 
 
