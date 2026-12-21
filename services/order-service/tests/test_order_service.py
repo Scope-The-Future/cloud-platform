@@ -143,7 +143,45 @@ async def test_payment_webhook_marks_order_paid(monkeypatch: pytest.MonkeyPatch)
         transaction_id="tx-1",
     )
     assert order.payment_status == "paid"
+    assert order.status == "sent_to_kitchen"
     assert order.confirm_deadline is not None
+
+
+@pytest.mark.asyncio
+async def test_point_paid_event_moves_new_order_to_kitchen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order_id = uuid4()
+    order = SimpleNamespace(
+        id=order_id,
+        point_id="point-1",
+        status="new",
+        payment_status="pending",
+        updated_at=None,
+        total=Decimal("100.00"),
+        currency="RUB",
+    )
+    history = []
+
+    class Repository(FakeRepository):
+        async def get_for_update(self, _: object):
+            return order
+
+        async def add_history(self, *args: object) -> None:
+            history.append(args)
+
+    monkeypatch.setattr(service_module, "OrderRepository", Repository)
+    await OrderService(FakeSession()).handle_point_event(
+        {
+            "event_id": "event-paid",
+            "point_id": "point-1",
+            "order_id": str(order_id),
+            "status": "Paid",
+        }
+    )
+    assert order.payment_status == "paid"
+    assert order.status == "sent_to_kitchen"
+    assert len(history) == 1
 
 
 @pytest.mark.asyncio
