@@ -6,7 +6,7 @@ import os
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +19,7 @@ from app.api.schemas import (
 from app.core.auth import guest_id_from_headers
 from app.core.errors import ApiError
 from app.core.service import OrderService
+from app.core.stripe_payments import StripePaymentService
 from app.db.database import get_database_session
 
 router = APIRouter()
@@ -137,6 +138,24 @@ async def start_payment(
 ) -> dict[str, object]:
     guest_id = guest_id_from_headers(authorization, x_guest_id)
     return await OrderService(session).start_payment(order_id, guest_id)
+
+
+@router.post("/api/v1/orders/{order_id}/stripe-checkout")
+async def stripe_checkout(order_id: UUID, authorization: str | None = Header(default=None),
+                          session: AsyncSession = Depends(get_database_session)) -> dict[str, str]:
+    return await StripePaymentService(session).checkout(order_id, guest_id_from_headers(authorization, None))
+
+
+@router.post('/api/v1/stripe/webhook')
+async def stripe_webhook(request: Request, stripe_signature: str = Header(default='', alias='Stripe-Signature'),
+                         session: AsyncSession = Depends(get_database_session)) -> dict[str, bool]:
+    payload = bytearray()
+    async for chunk in request.stream():
+        payload.extend(chunk)
+        if len(payload) > 262144:
+            raise ApiError(413, 'body_too_large', 'Webhook body too large')
+    await StripePaymentService(session).webhook(bytes(payload), stripe_signature)
+    return {'received': True}
 
 
 @router.get("/api/v1/orders/{order_id}")
