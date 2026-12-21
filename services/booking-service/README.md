@@ -20,7 +20,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | `INTERNAL_TOKEN` | Токен для `/internal/v1/*` (`X-Internal-Token`) | пусто |
 | `DEV_MODE` | `1` — разрешает `X-Guest-Id` и запуск без `INTERNAL_TOKEN` | `0` |
 | `MIN_RESERVATION_HOURS` | Минимальная длительность брони | `1` |
-| `MAX_RESERVATION_HOURS` | Максимальная длительность брони | `10` |
+| `MAX_RESERVATION_HOURS` | Максимальная длительность брони | `12` |
 | `IDENTITY_JWKS_URL` / `IDENTITY_JWT_PUBLIC_KEY` | Проверка Bearer-токена identity-service вне `DEV_MODE` | пусто |
 | `IDENTITY_JWT_ALGORITHM`, `IDENTITY_JWT_AUDIENCE`, `IDENTITY_JWT_ISSUER`, `GUEST_ID_CLAIM` | Параметры проверки JWT | `RS256`, пусто, пусто, `guest_id` |
 | `GATEWAY_URL` | Базовый URL `gateway-ws` для вызовов в точку (пусто — вызовы выключены) | пусто |
@@ -56,7 +56,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ## Правила бронирования
 
-- Длительность от `MIN_RESERVATION_HOURS` до `MAX_RESERVATION_HOURS` (1–10 ч).
+- Длительность от `MIN_RESERVATION_HOURS` до `MAX_RESERVATION_HOURS` (1–12 ч).
 - `starts_at` должен быть в будущем; naive-время трактуется как UTC.
 - `guest_count <= capacity`, иначе `400`.
 - Пересечение `[starts_at, ends_at)` с активными бронями (`confirmed`, `seated`)

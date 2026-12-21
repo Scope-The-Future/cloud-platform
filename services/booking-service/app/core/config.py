@@ -28,7 +28,7 @@ class Settings:
             internal_token=internal_token,
             dev_mode=os.getenv("DEV_MODE", "0") == "1",
             min_reservation_hours=int(os.getenv("MIN_RESERVATION_HOURS", "1")),
-            max_reservation_hours=int(os.getenv("MAX_RESERVATION_HOURS", "10")),
+            max_reservation_hours=int(os.getenv("MAX_RESERVATION_HOURS", "12")),
             # gateway-ws is the only path to the local point: reservations made
             # in the cloud are pushed down through its /internal/v1 API.
             gateway_url=os.getenv("GATEWAY_URL", "").rstrip("/"),

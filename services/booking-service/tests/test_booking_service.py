@@ -293,7 +293,7 @@ async def test_reserve_happy_path_returns_201_confirmed(service: BookingService)
 @pytest.mark.asyncio
 async def test_reserve_duration_bounds(service: BookingService) -> None:
     start = now() + timedelta(minutes=30)
-    for duration in (30, 59, 601, 900):
+    for duration in (30, 59, 721, 900):
         with pytest.raises(ApiError) as error:
             await service.create_reservation(
                 "point-1",
@@ -303,7 +303,7 @@ async def test_reserve_duration_bounds(service: BookingService) -> None:
                 duration_minutes=duration,
             )
         assert error.value.status_code == 400
-    for duration in (60, 600):
+    for duration in (60, 720):
         _, status = await service.create_reservation(
             "point-1",
             "1",
