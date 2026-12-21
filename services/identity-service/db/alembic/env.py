@@ -2,7 +2,7 @@
 import asyncio
 from alembic import context
 from sqlalchemy import text
-from app.config import read_database_url
+from app.config import read_database_url, read_secret
 from app.db.database import build_engine
 from app.db.models import Base
 
@@ -22,6 +22,12 @@ async def run():
     try:
         async with engine.begin() as connection:
             await connection.execute(text('SELECT pg_advisory_xact_lock(:lock)'), {'lock': 8182050})
+            password = read_secret('POSTGRES_PASSWORD')
+            exists = await connection.scalar(text("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'identity_app')"))
+            if not exists:
+                await connection.execute(text('CREATE ROLE identity_app LOGIN'))
+            statement = await connection.scalar(text("SELECT format('ALTER ROLE identity_app LOGIN PASSWORD %L', CAST(:password AS text))"), {'password': password})
+            await connection.exec_driver_sql(statement)
             await connection.run_sync(migrate)
     finally:
         await engine.dispose()
