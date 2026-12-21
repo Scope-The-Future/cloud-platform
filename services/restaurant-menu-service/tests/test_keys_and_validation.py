@@ -26,7 +26,7 @@ def test_build_object_key_uses_uuid_path_and_extension() -> None:
     )
 
 
-@pytest.mark.parametrize("value", ["", "   ", "a/b", "a\\b", "../x", "a" * 256, "x\x00y"])
+@pytest.mark.parametrize("value", ["", "   ", "/a", "a/", "a//b", "a/./b", "a\\b", "../x", "a" * 256, "x\x00y"])
 def test_validate_image_key_rejects_unsafe_values(value: str) -> None:
     with pytest.raises(ApiError) as error:
         validate_image_key(value)
@@ -35,6 +35,7 @@ def test_validate_image_key_rejects_unsafe_values(value: str) -> None:
 
 def test_validate_image_key_accepts_point_dish_format() -> None:
     assert validate_image_key("Точка 1_Борщ") == "Точка 1_Борщ"
+    assert validate_image_key("seed/borsch.jpg") == "seed/borsch.jpg"
 
 
 @pytest.mark.parametrize(

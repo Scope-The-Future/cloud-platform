@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.errors import ApiError
-from app.core.keys import build_object_key
+from app.core.keys import build_object_key, validate_image_key
 from app.core.validation import validate_image_bytes
 from app.infrastructure.cache import MenuCache
 from app.infrastructure.repositories import MenuImageRepository
@@ -166,7 +166,18 @@ class ImageService:
             key: self._storage.presign_get(row.object_key, ttl)
             for key, row in rows.items()
         }
+        # Objects under seed/ are shared demo assets. All other keys require
+        # a point-scoped binding and must never expose arbitrary bucket objects.
+        for key in image_keys:
+            if key in urls or not key.startswith("seed/"):
+                continue
+            try:
+                validate_image_key(key)
+            except ApiError:
+                continue
+            if await self._storage.exists(key):
+                urls[key] = self._storage.presign_get(key, ttl)
         return {
             "urls": urls,
-            "missing": [key for key in image_keys if key not in rows],
+            "missing": [key for key in image_keys if key not in urls],
         }

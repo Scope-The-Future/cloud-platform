@@ -111,6 +111,17 @@ def test_store_and_read_menu_with_presigned_image(client: TestClient) -> None:
     assert body["items"][0]["image_url_expires_at"]
 
 
+def test_snapshot_accepts_seed_image_key(client: TestClient) -> None:
+    response = client.put(
+        f"/internal/v1/points/{POINT_ID}/menu",
+        json={"version": 1, "payload": menu_payload("seed/borsch.jpg")},
+        headers=TOKEN,
+    )
+    assert response.status_code == 200, response.text
+    response = client.get(f"/api/v1/points/{POINT_ID}/menu", headers=TOKEN)
+    assert response.json()["items"][0]["image_key"] == "seed/borsch.jpg"
+
+
 def test_stale_menu_version_is_rejected(client: TestClient) -> None:
     url = f"/internal/v1/points/{POINT_ID}/menu"
     assert client.put(

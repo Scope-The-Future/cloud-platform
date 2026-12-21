@@ -36,6 +36,9 @@ class FakeStorage:
     async def head_bucket(self) -> None:
         return None
 
+    async def exists(self, key: str) -> bool:
+        return key in self.objects
+
     def presign_get(self, key: str, ttl: int | None = None) -> str:
         return f"https://storage.test/{key}?X-Amz-Signature=test"
 
@@ -152,6 +155,18 @@ def test_reupload_replaces_object_and_keeps_binding_id(
     assert len(storage.objects) == 1
 
 
+def test_image_key_with_slash_can_be_uploaded_and_read(client: TestClient) -> None:
+    key = "seed/borsch.jpg"
+    response = client.put(
+        upload_url(key), content=PNG,
+        headers={"Content-Type": "image/png", "X-Dish-Id": DISH_ID, "X-Internal-Token": "test-internal-token"},
+    )
+    assert response.status_code == 200, response.text
+    response = client.get(upload_url(key), headers={"X-Internal-Token": "test-internal-token"})
+    assert response.status_code == 200, response.text
+    assert response.json()["imageKey"] == key
+
+
 def test_rejects_wrong_magic_bytes(client: TestClient) -> None:
     response = put_image(client, data=b"not-an-image" * 10)
     assert response.status_code == 409
@@ -197,6 +212,19 @@ def test_batch_resolve_reports_missing(client: TestClient) -> None:
     body = response.json()
     assert IMAGE_KEY in body["urls"]
     assert body["missing"] == ["unknown"]
+
+
+def test_batch_resolve_seed_objects_without_binding(client: TestClient, storage: FakeStorage) -> None:
+    storage.objects["seed/borsch.jpg"] = (b"image", "image/jpeg")
+    storage.objects["private/image.jpg"] = (b"private", "image/jpeg")
+    response = client.post(
+        "/internal/v1/menu/assets/resolve",
+        json={"pointId": POINT_ID, "imageKeys": ["seed/borsch.jpg", "seed/missing.jpg", "private/image.jpg"]},
+        headers={"X-Internal-Token": "test-internal-token"},
+    )
+    assert response.status_code == 200
+    assert "seed/borsch.jpg" in response.json()["urls"]
+    assert response.json()["missing"] == ["seed/missing.jpg", "private/image.jpg"]
 
 
 def test_delete_removes_row_and_object(client: TestClient, storage: FakeStorage, repository: FakeRepository) -> None:

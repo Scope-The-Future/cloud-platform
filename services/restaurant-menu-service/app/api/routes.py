@@ -68,7 +68,7 @@ async def _read_limited(request: Request, max_bytes: int):
 
 
 @router.put(
-    "/internal/v1/points/{point_id}/images/{image_key}",
+    "/internal/v1/points/{point_id}/images/{image_key:path}",
     dependencies=[Depends(require_internal)],
 )
 async def upload_image(
@@ -113,7 +113,7 @@ async def upload_image(
 
 
 @router.get(
-    "/internal/v1/points/{point_id}/images/{image_key}",
+    "/internal/v1/points/{point_id}/images/{image_key:path}",
     dependencies=[Depends(require_internal)],
 )
 async def resolve_image(
@@ -149,7 +149,7 @@ async def resolve_images(
 
 
 @router.delete(
-    "/internal/v1/points/{point_id}/images/{image_key}",
+    "/internal/v1/points/{point_id}/images/{image_key:path}",
     dependencies=[Depends(require_internal)],
 )
 async def delete_image(

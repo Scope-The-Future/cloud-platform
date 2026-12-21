@@ -5,10 +5,9 @@ The export contains image keys but no image files. When a file is not found in
 objects are left untouched, so real images can be uploaded later without the
 seed replacing them.
 
-Pass ``--point-id`` to also create ``menu_images`` rows. This is required for
-the menu API to resolve image URLs: it looks them up through that table rather
-than reading MinIO objects by the menu's image key directly. Without a point,
-the script only fills MinIO.
+Pass ``--point-id`` to also create point-scoped ``menu_images`` rows. Objects
+under ``seed/`` are shared demo assets and can be resolved without a binding;
+other object keys require a binding. Without a point, the script only fills MinIO.
 """
 
 from __future__ import annotations

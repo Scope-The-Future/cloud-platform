@@ -50,6 +50,7 @@ def validate_image_key(value: str) -> str:
     key = value.strip()
     if not key or len(key) > 255:
         raise ApiError(400, "invalid_request", "imageKey must contain 1..255 characters")
-    if CONTROL_RE.search(key) or "/" in key or "\\" in key or ".." in key:
+    if (CONTROL_RE.search(key) or "\\" in key or ".." in key
+            or any(part in ("", ".") for part in key.split("/"))):
         raise ApiError(400, "invalid_request", "imageKey contains forbidden characters")
     return key

@@ -75,6 +75,21 @@ class Storage:
         except (BotoCoreError, ClientError) as error:
             raise ApiError(503, "storage_unavailable", "MinIO is unavailable") from error
 
+    async def exists(self, key: str) -> bool:
+        def _head() -> bool:
+            try:
+                self._internal.head_object(Bucket=self._bucket, Key=key)
+                return True
+            except ClientError as error:
+                if error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+                    return False
+                raise
+
+        try:
+            return await anyio.to_thread.run_sync(_head)
+        except (BotoCoreError, ClientError) as error:
+            raise ApiError(503, "storage_unavailable", "MinIO is unavailable") from error
+
     def presign_get(self, key: str, ttl: int | None = None) -> str:
         # The public client signs the public host. Never use _internal here:
         # its signature would contain minio:9000 and be unusable outside compose.
