@@ -115,6 +115,7 @@ async def test_payment_webhook_marks_order_paid(monkeypatch: pytest.MonkeyPatch)
     order_id = uuid4()
     order = SimpleNamespace(
         id=order_id,
+        idempotency_key=None,
         status="new",
         payment_status="pending",
         transaction_id="tx-1",
@@ -210,6 +211,7 @@ async def test_cancelled_outbox_notifies_point(monkeypatch: pytest.MonkeyPatch) 
     order_id = uuid4()
     order = SimpleNamespace(
         id=order_id,
+        idempotency_key="11111111-1111-4111-8111-111111111111",
         guest_id="guest-1",
         point_id="point-1",
         status="new",
@@ -242,7 +244,11 @@ async def test_cancelled_outbox_notifies_point(monkeypatch: pytest.MonkeyPatch) 
     assert captured[0].exchange == "platform.orders"
     assert captured[0].routing_key == "point.order.cancelled"
     assert captured[0].body["event_type"] == "order.cancelled"
-    assert captured[0].body["payload"] == {"order_id": str(order_id), "reason": "guest"}
+    assert captured[0].body["payload"] == {
+        "order_id": str(order_id),
+        "operation_id": "11111111-1111-4111-8111-111111111111",
+        "reason": "guest",
+    }
     assert order.status == "closed_cancelled"
 
 
