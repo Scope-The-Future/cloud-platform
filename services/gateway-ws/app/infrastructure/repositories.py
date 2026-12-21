@@ -38,12 +38,11 @@ class PointRepository:
             statement = statement.where(Point.point_id.in_(point_ids))
         return list((await self._session.execute(statement)).scalars())
 
-    async def list_active(self, limit: int = 1000) -> list[Point]:
+    async def list_active(self) -> list[Point]:
         statement = (
             select(Point)
             .where(Point.status == "active")
             .order_by(Point.point_id)
-            .limit(limit)
         )
         return list((await self._session.execute(statement)).scalars())
 
