@@ -584,6 +584,9 @@ class OrderService:
                     "failed",
                 }:
                     order.payment_status = "paid"
+                    # The paid order is handed over to the point for cooking, so
+                    # the customer site must leave the "new" state immediately.
+                    order.status = "sent_to_kitchen"
                     order.confirm_deadline = now() + timedelta(
                         seconds=CONFIRM_DEADLINE_SECONDS
                     )
@@ -633,8 +636,16 @@ class OrderService:
             }
             reported_status = normalize_point_status(payload["status"])
             if reported_status in POINT_PAYMENT_STATUSES:
+                changed = False
                 if order.payment_status != "paid":
                     order.payment_status = "paid"
+                    changed = True
+                if order.status == "new":
+                    # The point confirmed the paid order (e.g. it was created
+                    # there from order.paid), so move it to the kitchen queue.
+                    order.status = "sent_to_kitchen"
+                    changed = True
+                if changed:
                     order.updated_at = now()
                     await self._repository.add_history(order, "point", event_id)
                 return
