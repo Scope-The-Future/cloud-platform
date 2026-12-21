@@ -53,6 +53,9 @@ class FakeRepository:
     async def get_for_update(self, _: object):
         return None
 
+    async def get_by_local_order_id(self, _: str, __: str):
+        return None
+
     async def add_outbox(self, _: object) -> None:
         return None
 
@@ -90,6 +93,92 @@ async def test_create_order_and_idempotency(monkeypatch: pytest.MonkeyPatch) -> 
     assert first_status == 201
     assert second_status == 200
     assert first["id"] == second["id"]
+
+
+@pytest.mark.asyncio
+async def test_create_order_places_order_on_point_and_stores_local_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GATEWAY_URL", "http://gateway.test")
+    local_order_id = str(uuid4())
+    key = str(uuid4())
+    sent: list[tuple[str, dict]] = []
+
+    async def place(point_id: str, body: dict):
+        sent.append((point_id, body))
+        return {"order_id": local_order_id, "operation_id": body["operation_id"]}
+
+    monkeypatch.setattr(
+        service_module.gateway, "place_online_order", place
+    )
+    service = OrderService(FakeSession())
+
+    async def menu(_):
+        return {
+            "accepts_online_orders": True,
+            "items": {
+                "dish-1": {"base_price": 100, "modifier_options": []}
+            },
+        }
+
+    monkeypatch.setattr(service, "_fetch_menu", menu)
+    payload = CreateOrderRequest(
+        point_id="point-1",
+        table_number="5",
+        covers=2,
+        items=[{"dish_id": "dish-1", "quantity": 2, "course": 1}],
+    )
+    order, status = await service.create_order("guest-1", key, payload, "hash")
+    assert status == 201
+    assert order["status"] == "new"
+    assert len(sent) == 1
+    point_id, body = sent[0]
+    assert point_id == "point-1"
+    assert body["operation_id"] == key
+    assert body["table_number"] == "5"
+    assert body["covers"] == 2
+    assert body["items"][0]["menu_item_id"] == "dish-1"
+    assert body["items"][0]["qty"] == 2
+    stored = FakeRepository.orders[("guest-1", key)]
+    assert stored.local_order_id == local_order_id
+
+
+@pytest.mark.asyncio
+async def test_create_order_fails_when_point_is_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GATEWAY_URL", "http://gateway.test")
+
+    async def place(_: str, __: dict):
+        raise service_module.gateway.GatewayError(
+            "point is offline",
+            status_code=503,
+            error_code="point_offline",
+        )
+
+    monkeypatch.setattr(
+        service_module.gateway, "place_online_order", place
+    )
+    service = OrderService(FakeSession())
+
+    async def menu(_):
+        return {
+            "accepts_online_orders": True,
+            "items": {
+                "dish-1": {"base_price": 100, "modifier_options": []}
+            },
+        }
+
+    monkeypatch.setattr(service, "_fetch_menu", menu)
+    payload = CreateOrderRequest(
+        point_id="point-1",
+        items=[{"dish_id": "dish-1", "quantity": 1}],
+    )
+    with pytest.raises(ApiError) as error:
+        await service.create_order("guest-1", str(uuid4()), payload, "hash")
+    assert error.value.status_code == 503
+    assert error.value.error_code == "point_offline"
+    assert FakeRepository.orders == {}
 
 
 def test_payable_state_and_total_limit() -> None:
@@ -243,6 +332,90 @@ async def test_point_event_accepts_local_status_names(
 
 
 @pytest.mark.asyncio
+async def test_point_event_matches_order_by_local_order_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local_order_id = str(uuid4())
+    cloud_order_id = uuid4()
+    order = SimpleNamespace(
+        id=cloud_order_id,
+        point_id="point-1",
+        status="sent_to_kitchen",
+        payment_status="paid",
+        local_order_id=local_order_id,
+        updated_at=None,
+        total=Decimal("100.00"),
+        currency="RUB",
+    )
+    looked_up: list[tuple[str, str]] = []
+    history = []
+
+    class Repository(FakeRepository):
+        async def get_for_update(self, _: object):
+            return None
+
+        async def get_by_local_order_id(self, point_id: str, ref: str):
+            looked_up.append((point_id, ref))
+            return order
+
+        async def add_history(self, *args: object) -> None:
+            history.append(args)
+
+    monkeypatch.setattr(service_module, "OrderRepository", Repository)
+    await OrderService(FakeSession()).handle_point_event(
+        {
+            "event_id": "event-local-1",
+            "point_id": "point-1",
+            "order_id": local_order_id.upper(),
+            "status": "Cooking",
+            "event_type": "order.status_changed",
+        }
+    )
+    assert looked_up == [("point-1", local_order_id)]
+    assert order.status == "cooking"
+    assert len(history) == 1
+
+
+@pytest.mark.asyncio
+async def test_point_event_ignores_order_created_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cloud_order_id = uuid4()
+    order = SimpleNamespace(
+        id=cloud_order_id,
+        point_id="point-1",
+        status="new",
+        payment_status="pending",
+        local_order_id=str(uuid4()),
+        updated_at=None,
+        total=Decimal("100.00"),
+        currency="RUB",
+    )
+    history = []
+
+    class Repository(FakeRepository):
+        async def get_for_update(self, _: object):
+            return order
+
+        async def add_history(self, *args: object) -> None:
+            history.append(args)
+
+    monkeypatch.setattr(service_module, "OrderRepository", Repository)
+    await OrderService(FakeSession()).handle_point_event(
+        {
+            "event_id": "event-created-1",
+            "point_id": "point-1",
+            "order_id": str(cloud_order_id),
+            "status": "Accepted",
+            "event_type": "order.created",
+        }
+    )
+    assert order.status == "new"
+    assert order.payment_status == "pending"
+    assert history == []
+
+
+@pytest.mark.asyncio
 async def test_cancelled_outbox_notifies_point(monkeypatch: pytest.MonkeyPatch) -> None:
     captured = []
     order_id = uuid4()
@@ -280,7 +453,11 @@ async def test_cancelled_outbox_notifies_point(monkeypatch: pytest.MonkeyPatch) 
     assert captured[0].exchange == "platform.orders"
     assert captured[0].routing_key == "point.order.cancelled"
     assert captured[0].body["event_type"] == "order.cancelled"
-    assert captured[0].body["payload"] == {"order_id": str(order_id), "reason": "guest"}
+    assert captured[0].body["payload"] == {
+        "order_id": str(order_id),
+        "operation_id": str(order_id),
+        "reason": "guest",
+    }
     assert order.status == "closed_cancelled"
 
 
