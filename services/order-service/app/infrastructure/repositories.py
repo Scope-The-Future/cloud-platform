@@ -34,6 +34,26 @@ class OrderRepository:
         )
         return result.scalar_one_or_none()
 
+    async def get_by_local_order_id(
+        self,
+        point_id: str,
+        local_order_id: str,
+    ) -> OnlineOrder | None:
+        result = await self._session.execute(
+            select(OnlineOrder)
+            .where(
+                OnlineOrder.point_id == point_id,
+                OnlineOrder.local_order_id == local_order_id,
+            )
+            .options(
+                selectinload(OnlineOrder.items).selectinload(
+                    OnlineOrderItem.modifiers
+                )
+            )
+            .with_for_update()
+        )
+        return result.scalar_one_or_none()
+
     async def get(self, order_id: UUID) -> OnlineOrder | None:
         result = await self._session.execute(
             select(OnlineOrder)

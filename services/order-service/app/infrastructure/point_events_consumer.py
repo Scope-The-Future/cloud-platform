@@ -17,7 +17,6 @@ import json
 import logging
 import os
 from typing import Any
-from uuid import UUID
 
 import aio_pika
 from aio_pika import ExchangeType
@@ -104,7 +103,6 @@ def validate_payload(payload: dict[str, Any]) -> None:
         raise ValueError("point_id is required")
     if not payload["order_id"]:
         raise ValueError("order_id is required")
-    UUID(payload["order_id"])
 
 
 async def _handle_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:

@@ -17,6 +17,7 @@ from app.db.models import (
     OnlineOrderItemModifier,
     OrderOutbox,
 )
+from app.infrastructure import gateway
 from app.infrastructure.repositories import OrderRepository
 
 from .errors import ApiError
@@ -45,6 +46,35 @@ POINT_STATUS_ALIASES: dict[str, str] = {
     "canceled": "cancelled",
 }
 POINT_PAYMENT_STATUSES = frozenset({"paid"})
+# Point events that carry a snapshot of an order, not a status transition:
+# ``order.created`` describes the freshly placed order (``accepted``) and must
+# not move a cloud order past ``new`` before it is paid.
+POINT_NON_STATUS_EVENTS = frozenset({"order.created"})
+
+
+def _order_operation_id(order_id: UUID, idempotency_key: Any) -> str:
+    """Stable point-side operation id for a cloud order.
+
+    The website uses a UUID Idempotency-Key, which is reused as operation_id so
+    the point deduplicates place_online_order retries. Non-UUID keys fall back
+    to the cloud order id (also a UUID) so events can still be correlated.
+    """
+    if idempotency_key:
+        try:
+            return str(UUID(str(idempotency_key)))
+        except (TypeError, ValueError, AttributeError):
+            pass
+    return str(order_id)
+
+
+def _normalize_order_ref(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return str(UUID(text))
+    except (TypeError, ValueError, AttributeError):
+        return text.lower()
 
 
 def normalize_point_status(value: Any) -> str:
@@ -333,8 +363,10 @@ class OrderService:
             )
 
         created_at = now()
+        order_id = uuid4()
+        operation_id = _order_operation_id(order_id, idempotency_key)
         order = OnlineOrder(
-            id=uuid4(),
+            id=order_id,
             guest_id=guest_id,
             point_id=payload.point_id,
             status="new",
@@ -345,6 +377,7 @@ class OrderService:
             currency="RUB",
             idempotency_key=idempotency_key,
             request_hash=request_hash,
+            local_order_id=None,
             pay_deadline=created_at + timedelta(seconds=PAY_DEADLINE_SECONDS),
             confirm_deadline=None,
             cancel_reason=None,
@@ -352,6 +385,8 @@ class OrderService:
             updated_at=created_at,
             items=order_items,
         )
+        if gateway.enabled():
+            await self._place_order_on_point(order, guest_id, operation_id)
         await self._repository.add(order)
         await self._repository.add_history(order, "guest")
         try:
@@ -612,15 +647,32 @@ class OrderService:
         payload: dict[str, Any],
     ) -> None:
         event_id = str(payload["event_id"])
+        point_id = str(payload["point_id"])
+        order_ref = str(payload.get("order_id") or "")
+        if str(payload.get("event_type") or "") in POINT_NON_STATUS_EVENTS:
+            # The point reports the creation of the order it was asked to place
+            # (``accepted``) before the guest has paid; that snapshot must not
+            # move the cloud order out of ``new``.
+            return
         refund: tuple[UUID, Decimal, str] | None = None
         async with self._session.begin():
             if await self._repository.history_event_exists(event_id):
                 return
-            order = await self._repository.get_for_update(UUID(payload["order_id"]))
-            if (
-                order is None
-                or order.point_id != str(payload["point_id"])
-            ):
+            order = None
+            try:
+                order = await self._repository.get_for_update(UUID(order_ref))
+            except (TypeError, ValueError, AttributeError):
+                order = None
+            if order is None or order.point_id != point_id:
+                # Point status events carry the point-side order id returned
+                # by place_online_order, not the cloud order id.
+                local_ref = _normalize_order_ref(order_ref)
+                if local_ref:
+                    order = await self._repository.get_by_local_order_id(
+                        point_id,
+                        local_ref,
+                    )
+            if order is None or order.point_id != point_id:
                 return
             if await self._repository.history_event_exists(event_id):
                 return
@@ -727,6 +779,42 @@ class OrderService:
             for message in messages
         ]
 
+    async def _place_order_on_point(
+        self,
+        order: OnlineOrder,
+        guest_id: str,
+        operation_id: str,
+    ) -> None:
+        """Create the order on the local point before payment via gateway-ws."""
+        body = {
+            "guest_id": guest_id,
+            "operation_id": operation_id,
+            "idempotency_key": operation_id,
+            "table_number": order.table_number,
+            "covers": order.covers,
+            "items": [
+                {
+                    "menu_item_id": item.dish_id,
+                    "qty": item.quantity,
+                    "course": item.course,
+                    "seat": item.seat,
+                    "notes": item.notes,
+                }
+                for item in order.items
+            ],
+        }
+        try:
+            placed = await gateway.place_online_order(order.point_id, body)
+        except gateway.GatewayError as error:
+            raise ApiError(
+                error.status_code,
+                error.error_code,
+                error.message,
+            ) from error
+        order.local_order_id = _normalize_order_ref(
+            gateway.point_order_id(placed)
+        )
+
     async def _fetch_menu(self, point_id: str) -> dict[str, Any]:
         try:
             async with httpx.AsyncClient() as client:
@@ -799,7 +887,10 @@ class OrderService:
         }
 
     async def _add_paid_outbox(self, order: OnlineOrder) -> None:
-        operation_id = _uuid_string(order.idempotency_key)
+        operation_id = _order_operation_id(
+            order.id,
+            getattr(order, "idempotency_key", None),
+        )
         body = {
             "kind": "online_order",
             "version": 2,
@@ -844,7 +935,10 @@ class OrderService:
         )
 
     async def _add_cancelled_outbox(self, order: OnlineOrder) -> None:
-        operation_id = _uuid_string(order.idempotency_key)
+        operation_id = _order_operation_id(
+            order.id,
+            getattr(order, "idempotency_key", None),
+        )
         body = {
             "kind": "online_order",
             "version": 2,

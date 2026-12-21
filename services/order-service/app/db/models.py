@@ -42,6 +42,9 @@ class OnlineOrder(Base):
     cancel_reason: Mapped[str | None] = mapped_column(String(24))
     idempotency_key: Mapped[str | None] = mapped_column(Text)
     request_hash: Mapped[str | None] = mapped_column(Text)
+    # Order id of the same order in the local point application, returned by
+    # place_online_order. Point status events carry this id, not the cloud one.
+    local_order_id: Mapped[str | None] = mapped_column(String(128))
     transaction_id: Mapped[str | None] = mapped_column(String(128))
     pay_deadline: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
