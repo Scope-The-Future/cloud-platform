@@ -37,7 +37,12 @@ def _decode_token(token: str) -> dict[str, Any]:
     if IDENTITY_JWKS_URL:
         from jwt import PyJWKClient
 
-        key: Any = PyJWKClient(IDENTITY_JWKS_URL).get_signing_key_from_jwt(token).key
+        try:
+            key: Any = PyJWKClient(IDENTITY_JWKS_URL).get_signing_key_from_jwt(token).key
+        except jwt.PyJWKClientConnectionError as exc:
+            raise ApiError(503, "auth_unavailable", "Identity service is unavailable") from exc
+        except jwt.PyJWTError as exc:
+            raise ApiError(401, "unauthorized", "Bearer token is invalid") from exc
     elif IDENTITY_JWT_PUBLIC_KEY:
         key = IDENTITY_JWT_PUBLIC_KEY
     else:
