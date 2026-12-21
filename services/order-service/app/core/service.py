@@ -788,6 +788,7 @@ class OrderService:
         }
 
     async def _add_paid_outbox(self, order: OnlineOrder) -> None:
+        operation_id = _uuid_string(order.idempotency_key)
         body = {
             "kind": "online_order",
             "version": 2,
@@ -795,6 +796,7 @@ class OrderService:
             "event_type": "order.paid",
             "payload": {
                 "order_id": str(order.id),
+                "operation_id": operation_id,
                 "created_at": iso(order.created_at),
                 "total": money(order.total),
                 "payment_status": order.payment_status,
@@ -831,6 +833,7 @@ class OrderService:
         )
 
     async def _add_cancelled_outbox(self, order: OnlineOrder) -> None:
+        operation_id = _uuid_string(order.idempotency_key)
         body = {
             "kind": "online_order",
             "version": 2,
@@ -838,6 +841,7 @@ class OrderService:
             "event_type": "order.cancelled",
             "payload": {
                 "order_id": str(order.id),
+                "operation_id": operation_id,
                 "reason": order.cancel_reason or "guest",
             },
         }
@@ -877,3 +881,13 @@ class OrderService:
             return True
         except ValueError:
             return False
+
+
+def _uuid_string(value: str | None) -> str | None:
+    """Return UUID idempotency keys in a point-contract-friendly form."""
+    if not value:
+        return None
+    try:
+        return str(UUID(value))
+    except (TypeError, ValueError):
+        return None
