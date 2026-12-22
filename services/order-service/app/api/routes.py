@@ -6,8 +6,9 @@ import os
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (
@@ -19,6 +20,7 @@ from app.api.schemas import (
 from app.core.auth import guest_id_from_headers
 from app.core.errors import ApiError
 from app.core.service import OrderService
+from app.core.stripe_payments import StripePaymentService
 from app.db.database import get_database_session
 
 router = APIRouter()
@@ -137,6 +139,32 @@ async def start_payment(
 ) -> dict[str, object]:
     guest_id = guest_id_from_headers(authorization, x_guest_id)
     return await OrderService(session).start_payment(order_id, guest_id)
+
+
+@router.post("/api/v1/orders/{order_id}/stripe-checkout")
+async def stripe_checkout(order_id: UUID, authorization: str | None = Header(default=None),
+                          session: AsyncSession = Depends(get_database_session)) -> dict[str, str]:
+    return await StripePaymentService(session).checkout(order_id, guest_id_from_headers(authorization, None))
+
+
+class PaymentConfirmation(BaseModel):
+    order_id: UUID
+    session_id: str = Field(pattern=r'^cs_test_', max_length=255)
+    currency: str = Field(min_length=3, max_length=3)
+    amount_minor: int = Field(gt=0)
+    event_id: str = Field(min_length=1, max_length=255)
+    transaction_id: str = Field(max_length=255)
+
+
+@router.post('/internal/v1/payment-confirmations')
+async def confirm_payment(payload: PaymentConfirmation,
+                          payment_token: str = Header(default='', alias='X-Payment-Token'),
+                          session: AsyncSession = Depends(get_database_session)) -> dict[str, bool]:
+    token = os.getenv('PAYMENT_SERVICE_TOKEN')
+    if not token or not hmac.compare_digest(payment_token.encode(), token.encode()):
+        raise ApiError(401, 'unauthorized', 'Invalid payment service token')
+    await StripePaymentService(session).confirm(**payload.model_dump())
+    return {'received': True}
 
 
 @router.get("/api/v1/orders/{order_id}")

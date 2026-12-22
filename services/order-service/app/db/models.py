@@ -45,6 +45,8 @@ class OnlineOrder(Base):
     # Order id of the same order in the local point application, returned by
     # place_online_order. Point status events carry this id, not the cloud one.
     local_order_id: Mapped[str | None] = mapped_column(String(128))
+    stripe_session_id: Mapped[str | None] = mapped_column(String(255), unique=True)
+    stripe_checkout_url: Mapped[str | None] = mapped_column(Text)
     transaction_id: Mapped[str | None] = mapped_column(String(128))
     pay_deadline: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
