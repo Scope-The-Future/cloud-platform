@@ -8,6 +8,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (
@@ -146,15 +147,23 @@ async def stripe_checkout(order_id: UUID, authorization: str | None = Header(def
     return await StripePaymentService(session).checkout(order_id, guest_id_from_headers(authorization, None))
 
 
-@router.post('/api/v1/stripe/webhook')
-async def stripe_webhook(request: Request, stripe_signature: str = Header(default='', alias='Stripe-Signature'),
-                         session: AsyncSession = Depends(get_database_session)) -> dict[str, bool]:
-    payload = bytearray()
-    async for chunk in request.stream():
-        payload.extend(chunk)
-        if len(payload) > 262144:
-            raise ApiError(413, 'body_too_large', 'Webhook body too large')
-    await StripePaymentService(session).webhook(bytes(payload), stripe_signature)
+class PaymentConfirmation(BaseModel):
+    order_id: UUID
+    session_id: str = Field(pattern=r'^cs_test_', max_length=255)
+    currency: str = Field(min_length=3, max_length=3)
+    amount_minor: int = Field(gt=0)
+    event_id: str = Field(min_length=1, max_length=255)
+    transaction_id: str = Field(max_length=255)
+
+
+@router.post('/internal/v1/payment-confirmations')
+async def confirm_payment(payload: PaymentConfirmation,
+                          payment_token: str = Header(default='', alias='X-Payment-Token'),
+                          session: AsyncSession = Depends(get_database_session)) -> dict[str, bool]:
+    token = os.getenv('PAYMENT_SERVICE_TOKEN')
+    if not token or not hmac.compare_digest(payment_token.encode(), token.encode()):
+        raise ApiError(401, 'unauthorized', 'Invalid payment service token')
+    await StripePaymentService(session).confirm(**payload.model_dump())
     return {'received': True}
 
 

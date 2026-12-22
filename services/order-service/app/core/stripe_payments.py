@@ -1,12 +1,15 @@
-"""Transactional checkout and webhook processing for Stripe test mode."""
+"""Keep order ownership, payment state and the kitchen outbox transactional."""
+import os
 from datetime import timedelta
+
+import httpx
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ApiError
 from app.core.service import OrderService, now
-from app.infrastructure.stripe_checkout import create_checkout, verify_webhook
+
 
 
 class StripePaymentService:
@@ -21,33 +24,40 @@ class StripePaymentService:
             self.orders._validate_payable(order)
             if order.stripe_session_id and order.stripe_checkout_url:
                 return {'checkout_url': order.stripe_checkout_url}
-            checkout = await create_checkout(order.id, order.total, order.currency)
-            if checkout.livemode or not checkout.id or not checkout.url:
-                raise ApiError(502, 'stripe_invalid_response', 'Stripe returned an invalid session')
-            order.stripe_session_id = checkout.id
-            order.stripe_checkout_url = checkout.url
-            return {'checkout_url': checkout.url}
+            token = os.getenv('PAYMENT_SERVICE_TOKEN')
+            if not token:
+                raise ApiError(503, 'payment_not_configured', 'Payment service is not configured')
+            url = os.getenv('STRIPE_PAYMENT_SERVICE_URL', 'http://payment-service:8000')
+            try:
+                async with httpx.AsyncClient(timeout=8) as client:
+                    response = await client.post(
+                        f'{url}/internal/v1/checkouts',
+                        headers={'X-Payment-Token': token},
+                        json={'order_id': str(order.id), 'total': str(order.total), 'currency': order.currency},
+                    )
+                response.raise_for_status()
+                checkout = response.json()
+                session_id = checkout['session_id']
+                checkout_url = checkout['checkout_url']
+                if not session_id.startswith('cs_test_') or not checkout_url.startswith('https://checkout.stripe.com/'):
+                    raise ValueError('Invalid checkout')
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise ApiError(503, 'payment_unavailable', 'Payment service is temporarily unavailable') from exc
+            order.stripe_session_id = session_id
+            order.stripe_checkout_url = checkout_url
+            return {'checkout_url': checkout_url}
 
-    async def webhook(self, payload: bytes, signature: str) -> None:
-        event = verify_webhook(payload, signature)
-        if event['livemode'] or event['type'] != 'checkout.session.completed':
-            return
-        checkout = event['data']['object']
-        if checkout.get('payment_status') != 'paid':
-            return
-        try:
-            order_id = UUID(checkout['client_reference_id'])
-        except (KeyError, ValueError, TypeError) as exc:
-            raise ApiError(400, 'invalid_event', 'Invalid Stripe event') from exc
+    async def confirm(self, *, order_id: UUID, session_id: str, currency: str,
+                      amount_minor: int, event_id: str, transaction_id: str) -> None:
         async with self.session.begin():
             order = await self.orders._repository.get_for_update(order_id)
             if order is None or not order.stripe_session_id:
                 raise ApiError(503, 'order_not_ready', 'Order not ready; retry webhook')
-            if (checkout.get('id') != order.stripe_session_id or
-                checkout.get('currency', '').upper() != order.currency.upper() or
-                checkout.get('amount_total') != int(order.total * 100)):
+            if (session_id != order.stripe_session_id or
+                currency.upper() != order.currency.upper() or
+                amount_minor != int(order.total * 100)):
                 raise ApiError(400, 'payment_mismatch', 'Stripe payment does not match order')
-            if await self.orders._repository.history_event_exists(event['id']):
+            if await self.orders._repository.history_event_exists(event_id):
                 return
             if order.payment_status == 'paid':
                 return
@@ -58,6 +68,6 @@ class StripePaymentService:
                 order.status = 'sent_to_kitchen'
                 order.confirm_deadline = now() + timedelta(seconds=900)
                 await self.orders._add_paid_outbox(order)
-            order.transaction_id = str(checkout.get('payment_intent') or '')
+            order.transaction_id = transaction_id
             order.updated_at = now()
-            await self.orders._repository.add_history(order, 'payment', event['id'])
+            await self.orders._repository.add_history(order, 'payment', event_id)
